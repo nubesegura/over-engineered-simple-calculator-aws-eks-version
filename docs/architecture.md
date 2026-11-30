@@ -7,6 +7,7 @@
 > - AWS components: [architecture.drawio](architecture.drawio), [architecture.png](architecture.png)
 > - Layers (edge, compute, data, operations): [layers.drawio](layers.drawio), [layers.png](layers.png)
 > - GitHub Actions pipelines (open in a browser; works offline): [workflows-flow-animation.html](workflows-flow-animation.html)
+> - Scenario animation (open in a browser; works offline): [architecture-scenarios.html](architecture-scenarios.html)
 >
 > Related documents: [functional.md](functional.md) (what the product does), [technical.md](technical.md) (configuration, deployment, runbooks), [adr/](adr/README.md) (decisions).
 
