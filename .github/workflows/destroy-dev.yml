@@ -10,10 +10,11 @@ name: Destroy DEV
 # CloudFormation only: owner=cloudformation deletes the stacks of templates/stacks.json in reverse deploy
 # order (scripts/cfn_deploy.py destroy); owner=none ends green without destroying anything; owner=terraform,
 # owner=both or an unreadable owner fails closed.
-# Destroy order, all inside scripts/cfn_deploy.py destroy: the Helm uninstall of the calculator release and the
-# controllers through the CodeBuild deployment project (the NAT gateway is recreated only for that build), the wait
-# until the load balancer, target groups and controller security groups are gone, the removal of the SSM API
-# backend registration, then the stacks in reverse order; then the leftover check.
+# Destroy order, all inside scripts/cfn_deploy.py destroy: the unregister builds of the CodeBuild deployment project
+# (root, calculator, autoscaler, platform, leftovers; one start each, the NAT gateway is recreated only for them), the
+# wait until the load balancer, target groups and controller security groups are gone, the removal of the SSM API
+# backend registration, the argocd stack, then the other stacks in reverse order; then the leftover check. The
+# configuration repository and the baseline connection are never touched.
 on:
   workflow_dispatch:
     inputs:
@@ -46,9 +47,6 @@ jobs:
     concurrency:
       group: deploy-dev
       cancel-in-progress: false
-    env:
-      # Only printed next to the detected owner; it never decides what a destroy removes.
-      IAC_TOOL_CONFIGURED: ${{ vars.IAC_TOOL }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -72,6 +70,8 @@ jobs:
       - name: Validate environment configuration
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
+          MODE: ${{ inputs.mode }}
+          ARGOCD_IDC_REGION: ${{ vars.ARGOCD_IDC_REGION }}
           ROLE_ARN_SET: ${{ secrets.ROLE_ARN != '' }}
           AWS_ACCOUNT_ID_SET: ${{ secrets.AWS_ACCOUNT_ID != '' }}
         run: |
@@ -81,6 +81,12 @@ jobs:
             flag="${secret}_SET"
             [ "${!flag}" = "true" ] || { echo "::error::Secret '$secret' is not set in the 'dev' GitHub environment"; missing=1; }
           done
+          # The post-destroy check needs both values to verify the Identity Center application and the baseline
+          # connection; stop here, before anything is deleted, instead of failing after the destroy
+          if [ "$MODE" = "destroy" ]; then
+            [ -n "$ARGOCD_IDC_REGION" ] || { echo "::error::Variable 'ARGOCD_IDC_REGION' is not set in the 'dev' GitHub environment"; missing=1; }
+            [ -n "$(jq -r '.Parameters.BaselineConnectionParameterName // empty' parameters/dev.json)" ] || { echo "::error::Parameter 'BaselineConnectionParameterName' is empty in parameters/dev.json"; missing=1; }
+          fi
           [ "$missing" -eq 0 ] || exit 1
 
       - name: Setup Python
@@ -113,13 +119,12 @@ jobs:
           set -o pipefail
           python3 scripts/iac_owner_guard.py detect --env dev | tee -a "$GITHUB_OUTPUT"
 
-      - name: Owner and IAC_TOOL
+      - name: Owner of dev
         env:
           OWNER: ${{ steps.owner.outputs.owner }}
         run: |
-          CONFIGURED="${IAC_TOOL_CONFIGURED:-unset (defaults to cloudformation)}"
-          echo "Detected owner of dev: $OWNER. Configured IAC_TOOL: $CONFIGURED."
-          echo "Detected owner of dev: **$OWNER**. Configured IAC_TOOL: **$CONFIGURED**." >> "$GITHUB_STEP_SUMMARY"
+          echo "Detected owner of dev: $OWNER."
+          echo "Detected owner of dev: **$OWNER**." >> "$GITHUB_STEP_SUMMARY"
           if [ "$OWNER" = "terraform" ]; then
             echo "::error::dev is owned by Terraform state, which this repository does not manage. Destroy it from the repository that created it."
             exit 1
@@ -137,7 +142,7 @@ jobs:
         if: steps.owner.outputs.owner == 'cloudformation'
         run: python3 scripts/cfn_deploy.py destroy --env dev --mode plan
 
-      # Mode destroy: uninstall through the build project, wait for the load balancer, remove the SSM registration;
+      # Mode destroy: unregister through the build project, wait for the load balancer, remove the SSM registration;
       # then per stack: termination protection off, empty this project's buckets and repositories, delete-stack,
       # wait. The scheduler removes the NAT gateway first whether or not it exists. Stops on DELETE_FAILED.
       - name: Destroy (CloudFormation)
@@ -164,10 +169,16 @@ jobs:
         env:
           AWS_REGION: ${{ vars.AWS_REGION }}
           REPO_NAME: ${{ github.event.repository.name }}
+          ARGOCD_IDC_REGION: ${{ vars.ARGOCD_IDC_REGION }}
         run: |
           set +e
-          python3 scripts/post_destroy_check.py --repo-name "$REPO_NAME" --env dev --region "$AWS_REGION" --retries 4 --wait 60 | tee "$RUNNER_TEMP/post-destroy.txt"
+          # The Identity Center application lives in the Region of the instance; the baseline connection is only read
+          options=(--connection-parameter "$(jq -r '.Parameters.BaselineConnectionParameterName // empty' parameters/dev.json)")
+          [ -z "$ARGOCD_IDC_REGION" ] || options+=(--idc-region "$ARGOCD_IDC_REGION")
+          python3 scripts/post_destroy_check.py --repo-name "$REPO_NAME" --env dev --region "$AWS_REGION" --retries 4 --wait 60 "${options[@]}" | tee "$RUNNER_TEMP/post-destroy.txt"
           rc=${PIPESTATUS[0]}
+          # Exit codes: 0 clean, 1 something is left, 2 a read failed, 3 INCOMPLETE (a check was skipped: not a clean result)
+          [ "$rc" -ne 3 ] || echo "::error::Post-destroy check INCOMPLETE (exit 3): a check was skipped, so nothing is proven clean"
           {
             echo "### Post-destroy check"
             echo '```'

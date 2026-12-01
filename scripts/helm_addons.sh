@@ -1,28 +1,23 @@
 #!/usr/bin/env bash
-# Installs the in-cluster controllers with Helm: the AWS Load Balancer Controller first (the Ingress of the
-# calculator needs it), then the Cluster Autoscaler. Run by the deployment build project (DEPLOY_COMMAND=addons)
+# Installs or upgrades the Cluster Autoscaler with Helm. Run by the deployment build project (DEPLOY_COMMAND=addons)
 # from the verified source archive, with the kubeconfig of the cluster already written by the buildspec.
 #
+# TEMPORARY EXCEPTION (spec 002, item IB-07): this is the only release that the build project still installs. Argo CD
+# owns the calculator, the AWS Load Balancer Controller and its operator RBAC; this script never touches them. The
+# whole path ends with spec 003 (Karpenter or EKS Auto Mode replaces the Cluster Autoscaler).
+#
 # Inputs, all from the environment of the build (non-secret):
-#   CLUSTER_NAME, VPC_ID, KUBERNETES_VERSION, ENV_TYPE, AWS_REGION (or AWS_DEFAULT_REGION)
-#   TAG_TEAM_OWNER, TAG_PROJECT_NAME, TAG_APP_NAME, TAG_REPO_NAME   the mandatory tags for the controller
+#   CLUSTER_NAME, KUBERNETES_VERSION, ENV_TYPE, AWS_REGION (or AWS_DEFAULT_REGION)
 #   ALLOW_AUTOSCALER_MINOR_SKEW   "true" accepts an autoscaler whose minor differs from the cluster's
 #
-# Chart versions are pinned together with the SHA-256 of the chart archive: the archive is pulled, checked
+# The chart version is pinned together with the SHA-256 of the chart archive: the archive is pulled, checked
 # and installed from the local file, so a changed or replaced chart in the repository fails here.
-# The *_CHART_SHA256 variables exist only so that tests can use a fake archive; the build never sets them.
+# CA_CHART_SHA256 exists only so that tests can use a fake archive; the build never sets it.
 #
 # Compatibility with the Kubernetes version of the cluster (checked against the upstream releases on 2026-10-08):
-#   AWS Load Balancer Controller chart 3.6.0 (app v3.6.0): documented requirement Kubernetes 1.22 or newer,
-#     no upper bound; built with the Kubernetes 0.36 client libraries.
 #   Cluster Autoscaler chart 9.59.0 with image v1.36.1: the newest published release; v1.37.0 is not
 #     published yet. The guard below stops the install on a cluster of another minor unless it is accepted.
 set -euo pipefail
-
-LBC_CHART_NAME="aws-load-balancer-controller"
-LBC_CHART_REPO="https://aws.github.io/eks-charts"
-LBC_CHART_VERSION="3.6.0"
-LBC_CHART_SHA256="${LBC_CHART_SHA256:-ee0403fcd713d6f1d28b1ff17d0d6d47e011cc4dd727a0aed0d95ae46897226a}"
 
 CA_CHART_NAME="cluster-autoscaler"
 CA_CHART_REPO="https://kubernetes.github.io/autoscaler"
@@ -47,7 +42,7 @@ require() {
   done
 }
 
-require CLUSTER_NAME VPC_ID KUBERNETES_VERSION ENV_TYPE TAG_TEAM_OWNER TAG_PROJECT_NAME TAG_APP_NAME TAG_REPO_NAME
+require CLUSTER_NAME KUBERNETES_VERSION ENV_TYPE
 region="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
 [ -n "$region" ] || fail "AWS_REGION is required"
 
@@ -89,36 +84,15 @@ pull_chart() {
   [ "$actual" = "$sha256" ] || fail "checksum of ${name} ${version} is ${actual}, expected ${sha256}"
 }
 
-lbc_replicas=1
-[ "$ENV_TYPE" = "prod" ] && lbc_replicas=2
-
-pull_chart "$LBC_CHART_NAME" "$LBC_CHART_REPO" "$LBC_CHART_VERSION" "$LBC_CHART_SHA256"
-helm upgrade --install "$LBC_CHART_NAME" "${work_dir}/${LBC_CHART_NAME}-${LBC_CHART_VERSION}.tgz" \
-  --namespace "$NAMESPACE" \
-  --atomic --timeout "$HELM_TIMEOUT" \
-  --values "${values_dir}/aws-load-balancer-controller.values.yaml" \
-  --set "replicaCount=${lbc_replicas}" \
-  --set-string "clusterName=${CLUSTER_NAME}" \
-  --set-string "region=${region}" \
-  --set-string "vpcId=${VPC_ID}" \
-  --set-string "defaultTags.team-owner=${TAG_TEAM_OWNER}" \
-  --set-string "defaultTags.project-name=${TAG_PROJECT_NAME}" \
-  --set-string "defaultTags.app-name=${TAG_APP_NAME}" \
-  --set-string "defaultTags.repo-name=${TAG_REPO_NAME}" \
-  --set-string "defaultTags.env-type=${ENV_TYPE}"
-
-# Read-only access to nodes and node metrics for the group bound to the bastion access entry. Idempotent;
-# skipped with a notice when the cluster does not answer.
-if kubectl get --raw=/readyz > /dev/null 2>&1; then
-  kubectl apply -f "${values_dir}/operator-rbac.yaml"
-else
-  echo "NOTICE: cluster not reachable with kubectl; operator-rbac.yaml not applied"
-fi
-
 if [ "$install_autoscaler" = "true" ]; then
   pull_chart "$CA_CHART_NAME" "$CA_CHART_REPO" "$CA_CHART_VERSION" "$CA_CHART_SHA256"
-  helm upgrade --install "$CA_CHART_NAME" "${work_dir}/${CA_CHART_NAME}-${CA_CHART_VERSION}.tgz"     --namespace "$NAMESPACE"     --atomic --timeout "$HELM_TIMEOUT"     --values "${values_dir}/cluster-autoscaler.values.yaml"     --set-string "autoDiscovery.clusterName=${CLUSTER_NAME}"     --set-string "awsRegion=${region}"
-  echo "Summary: installed ${LBC_CHART_NAME} ${LBC_CHART_VERSION}, ${CA_CHART_NAME} ${CA_CHART_VERSION} (image ${autoscaler_tag})"
+  helm upgrade --install "$CA_CHART_NAME" "${work_dir}/${CA_CHART_NAME}-${CA_CHART_VERSION}.tgz" \
+    --namespace "$NAMESPACE" \
+    --atomic --timeout "$HELM_TIMEOUT" \
+    --values "${values_dir}/cluster-autoscaler.values.yaml" \
+    --set-string "autoDiscovery.clusterName=${CLUSTER_NAME}" \
+    --set-string "awsRegion=${region}"
+  echo "Summary: installed ${CA_CHART_NAME} ${CA_CHART_VERSION} (image ${autoscaler_tag})"
 else
-  echo "Summary: installed ${LBC_CHART_NAME} ${LBC_CHART_VERSION}; ${CA_CHART_NAME} PENDING the release matching Kubernetes ${KUBERNETES_VERSION} (task 6.2)"
+  echo "Summary: ${CA_CHART_NAME} PENDING the release matching Kubernetes ${KUBERNETES_VERSION} (task 6.2)"
 fi

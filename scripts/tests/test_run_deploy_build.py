@@ -22,10 +22,11 @@ def archive_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def test_archive_holds_scripts_and_addons_without_tests_or_caches(archive_dir: Path) -> None:
+def test_archive_holds_scripts_addons_and_gitops_without_tests_or_caches(archive_dir: Path) -> None:
     path, digest = rdb.build_archive()
     names = zipfile.ZipFile(path).namelist()
     assert "scripts/helm_addons.sh" in names and "scripts/buildspec.yml" in names
+    assert "scripts/argocd_register.sh" in names and any(n.startswith("gitops/") for n in names)
     assert any(n.startswith("chart-addons/") for n in names)
     assert not any("/tests/" in n or "__pycache__" in n or n.endswith(".pyc") for n in names)
     assert names == sorted(names)
@@ -99,119 +100,220 @@ def test_run_fails_when_the_build_does_not_succeed(archive_dir: Path, cli: FakeC
     assert rdb.main(["run", "--env", "dev", "--command", "addons"]) == 1
 
 
-def test_command_is_restricted_to_the_allow_list() -> None:
-    with pytest.raises(SystemExit):
-        rdb.main(["run", "--env", "dev", "--command", "rm -rf"])
+def start_values(cli: FakeCli) -> dict[str, str]:
+    start = cli.called("codebuild start-build")[0]
+    return {o["name"]: o["value"] for o in json.loads(start[start.index("--environment-variables-override") + 1])}
 
 
-# --------------------------------------------------------------------------- build overrides (command deploy)
-DIGEST = "sha256:" + "a" * 64
-DEPLOY_ENV = {
-    "IMAGE_DIGEST": DIGEST,
-    "RUN_ID": "r12345",
+# --------------------------------------------------------------------------- allowed commands (14.2, 14.3)
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+REGISTER_ENV = {
+    "GITHUB_ORGANIZATION": "example-org",
+    "CONFIG_REPOSITORY_NAME": "example-gitops",
+    "CONNECTION_PARAMETER": "/baseline/codeconnections/github-connection-arn",
+    "WAF_ACL_PARAMETER": "",
     "WEB_ORIGIN": "https://page.example.invalid",
     "COGNITO_USER_POOL_ID": "us-east-2_ExamplePool",
     "COGNITO_APP_CLIENT_ID": "exampleclientid123",
-    "INGEST_QUEUE_URL": "https://sqs.us-east-2.amazonaws.com/123456789012/example-ingest",
-    "INGEST_BUCKET": "example-ingest-bucket",
-    "WAF_ACL_ARN": "",
-    "ACCESS_LOG_BUCKET": "",
+    "AWS_REGION": "us-east-2",
 }
-ALL_NAMES = list(DEPLOY_ENV)
+REGISTER_NAMES = list(REGISTER_ENV)
 
 
-def deploy_args() -> list[str]:
-    args = ["run", "--env", "dev", "--command", "deploy"]
-    for name in ALL_NAMES:
-        args += ["--pass", name]
-    return args
+@pytest.mark.parametrize("command", ["deploy", "uninstall"])
+def test_the_old_release_path_is_refused_naming_argo_cd(
+    command: str, cli: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert rdb.main(["run", "--env", "dev", "--command", command]) == 1
+    out = capsys.readouterr().out
+    assert "Argo CD" in out and command in out
+    assert not cli.calls
 
 
-def test_allow_list_has_no_way_to_override_the_source_or_the_command() -> None:
+def test_an_unknown_command_is_refused_naming_it(cli: FakeCli, capsys: pytest.CaptureFixture[str]) -> None:
+    assert rdb.main(["run", "--env", "dev", "--command", "rm -rf"]) == 1
+    assert "rm -rf" in capsys.readouterr().out and not cli.calls
+
+
+def test_passthrough_names_outside_the_allow_list_are_refused() -> None:
     assert "SOURCE_SHA256" not in rdb.PASSTHROUGH_ALLOWED and "DEPLOY_COMMAND" not in rdb.PASSTHROUGH_ALLOWED
+    assert "SOURCE_COMMIT" not in rdb.PASSTHROUGH_ALLOWED  # taken from the archived commit, never passed
     with pytest.raises(DeployError, match="not allowed"):
-        rdb.build_overrides("deploy", [*ALL_NAMES, "SOURCE_SHA256"], {**DEPLOY_ENV, "SOURCE_SHA256": "x"})
+        rdb.build_overrides("register", [*REGISTER_NAMES, "IMAGE_DIGEST"], "dev", {**REGISTER_ENV, "IMAGE_DIGEST": "x"})
+    with pytest.raises(DeployError, match="not allowed"):
+        rdb.build_overrides("addons", ["WEB_ORIGIN"], "dev", REGISTER_ENV)
     with pytest.raises(SystemExit):
-        rdb.main(["run", "--env", "dev", "--command", "deploy", "--pass", "DEPLOY_COMMAND"])
+        rdb.main(["run", "--env", "dev", "--command", "register", "--pass", "DEPLOY_COMMAND"])
 
 
-def test_optional_empty_values_are_left_out() -> None:
-    overrides = rdb.build_overrides("deploy", ALL_NAMES, DEPLOY_ENV)
-    assert {o["name"] for o in overrides} == set(rdb.PASSTHROUGH_REQUIRED)
-    with_waf = rdb.build_overrides("deploy", ALL_NAMES, {**DEPLOY_ENV, "WAF_ACL_ARN": "arn:x"})
-    assert "WAF_ACL_ARN" in {o["name"] for o in with_waf}
-    with_logs = rdb.build_overrides("deploy", ALL_NAMES, {**DEPLOY_ENV, "ACCESS_LOG_BUCKET": "example-alb-logs"})
-    assert "ACCESS_LOG_BUCKET" in {o["name"] for o in with_logs}
+def test_register_overrides_leave_an_empty_optional_value_out() -> None:
+    overrides = rdb.build_overrides("register", REGISTER_NAMES, "dev", REGISTER_ENV)
+    assert {o["name"] for o in overrides} == set(REGISTER_NAMES) - {"WAF_ACL_PARAMETER"}
 
 
-def test_storage_values_are_required_for_the_worker() -> None:
-    assert {"INGEST_QUEUE_URL", "INGEST_BUCKET"} <= set(rdb.PASSTHROUGH_REQUIRED)
-
-
-@pytest.mark.parametrize("name", rdb.PASSTHROUGH_REQUIRED)
-def test_empty_required_value_fails_without_printing_it(name: str) -> None:
+@pytest.mark.parametrize("name", rdb.REGISTER_REQUIRED)
+def test_an_empty_or_missing_required_value_fails_without_printing_it(name: str) -> None:
     with pytest.raises(DeployError, match=f"{name} is empty"):
-        rdb.build_overrides("deploy", ALL_NAMES, {**DEPLOY_ENV, name: "  "})
+        rdb.build_overrides("register", REGISTER_NAMES, "dev", {**REGISTER_ENV, name: "  "})
+    with pytest.raises(DeployError, match=f"needs {name}"):
+        rdb.build_overrides("register", [n for n in REGISTER_NAMES if n != name], "dev", REGISTER_ENV)
 
 
-def test_deploy_needs_every_required_name_to_be_passed() -> None:
-    with pytest.raises(DeployError, match="needs IMAGE_DIGEST"):
-        rdb.build_overrides("deploy", [n for n in ALL_NAMES if n != "IMAGE_DIGEST"], DEPLOY_ENV)
-    assert rdb.build_overrides("addons", [], {}) == []
+def test_prod_needs_the_web_acl_parameter_by_name() -> None:
+    with pytest.raises(DeployError, match="WAF_ACL_PARAMETER"):
+        rdb.build_overrides("register", REGISTER_NAMES, "prod", REGISTER_ENV)
+    waf = {**REGISTER_ENV, "WAF_ACL_PARAMETER": "/baseline/waf/web-acl-arn"}
+    assert "WAF_ACL_PARAMETER" in {o["name"] for o in rdb.build_overrides("register", REGISTER_NAMES, "prod", waf)}
 
 
 @pytest.mark.parametrize(
     ("name", "bad"),
     [
-        ("IMAGE_DIGEST", "latest"),
-        ("IMAGE_DIGEST", "sha256:abc"),
-        ("RUN_ID", "Run_1"),
+        ("GITHUB_ORGANIZATION", "-bad"),
+        ("CONFIG_REPOSITORY_NAME", "has space"),
+        ("CONNECTION_PARAMETER", "no-leading-slash"),
+        ("WAF_ACL_PARAMETER", "/with space"),
         ("WEB_ORIGIN", "http://page.example.invalid"),
         ("WEB_ORIGIN", "https://page.example.invalid/path"),
-        ("INGEST_QUEUE_URL", "http://sqs.us-east-2.amazonaws.com/123456789012/q"),
-        ("INGEST_QUEUE_URL", "https://example.invalid/123456789012/q"),
-        ("INGEST_BUCKET", "Bad_Bucket"),
-        ("ACCESS_LOG_BUCKET", "bucket/with/slash"),
+        ("COGNITO_USER_POOL_ID", "nopool"),
+        ("COGNITO_APP_CLIENT_ID", "Bad_Client"),
+        ("AWS_REGION", "useast2"),
+        ("TAG_TEAM_OWNER", "bad;value"),
     ],
 )
 def test_formats_are_checked_and_the_value_is_not_echoed(name: str, bad: str) -> None:
     with pytest.raises(DeployError) as error:
-        rdb.build_overrides("deploy", ALL_NAMES, {**DEPLOY_ENV, name: bad})
+        rdb.build_overrides("register", [*REGISTER_NAMES, name], "dev", {**REGISTER_ENV, name: bad})
     assert bad not in str(error.value)
 
 
-def test_deploy_run_passes_the_digest_and_never_logs_values(
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("CONNECTION_PARAMETER", "/baseline/123456789012/connection"),
+        ("TAG_TEAM_OWNER", "team 123456789012"),
+        ("COGNITO_USER_POOL_ID", "us-east-2_123456789012"),
+    ],
+)
+def test_a_value_that_holds_an_account_id_is_refused(name: str, value: str) -> None:
+    with pytest.raises(DeployError, match="twelve-digit") as error:
+        rdb.build_overrides("register", [*REGISTER_NAMES, name], "dev", {**REGISTER_ENV, name: value})
+    assert "123456789012" not in str(error.value)
+
+
+def test_status_and_unregister_options_are_checked() -> None:
+    good = {"app": "calculator", "revision": COMMIT, "timeout": "900", "step": None}
+    assert rdb.option_values("status", good) == {
+        "ARGOCD_APP": "calculator",
+        "ARGOCD_REVISION": COMMIT,
+        "ARGOCD_TIMEOUT": "900",
+    }
+    assert rdb.option_values("unregister", {"step": "leftovers"}) == {"UNREGISTER_STEP": "leftovers"}
+    assert rdb.option_values("addons", {}) == {}
+    for key, bad in (
+        ("app", "root"),
+        ("revision", "abc"),
+        ("revision", "A" * 40),
+        ("timeout", "0"),
+        ("timeout", "abc"),
+        ("timeout", str(rdb.STATUS_TIMEOUT_MAX_SECONDS + 1)),
+    ):
+        with pytest.raises(DeployError):
+            rdb.option_values("status", {**good, key: bad})
+    with pytest.raises(DeployError, match="--step"):
+        rdb.option_values("unregister", {"step": "everything"})
+    with pytest.raises(DeployError, match="not accepted"):
+        rdb.option_values("addons", {"step": "root"})
+    with pytest.raises(DeployError, match="not accepted"):
+        rdb.option_values("status", {**good, "step": "root"})
+
+
+def test_the_status_wait_fits_the_build_budget() -> None:
+    address_wait, install_margin, project_limit = 300, 180, 30 * 60
+    assert rdb.STATUS_TIMEOUT_MAX_SECONDS + address_wait + install_margin <= project_limit
+    assert "TimeoutInMinutes: 30" in (rdb.REPO_ROOT / "templates" / "deploy.yaml").read_text(encoding="utf-8")
+
+
+def test_a_revision_may_hold_twelve_digits_but_no_override_value_may() -> None:
+    commit = "123456789012" + "a" * 28
+    revision = rdb.option_values("status", {"app": "platform", "revision": commit, "timeout": "60"})
+    assert revision["ARGOCD_REVISION"] == commit  # a commit id is checked by its own format
+    with pytest.raises(DeployError, match="twelve-digit"):
+        rdb.build_overrides("register", [*REGISTER_NAMES], "dev", {**REGISTER_ENV, "COGNITO_APP_CLIENT_ID": commit})
+
+
+def test_status_run_passes_names_and_never_logs_values(
+    archive_dir: Path, cli: FakeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(archive_dir / "summary.md"))
+    fake_world(cli, "SUCCEEDED")
+    argv = ["run", "--env", "dev", "--command", "status", "--app", "platform", "--revision", COMMIT, "--timeout", "900"]
+    assert rdb.main(argv) == 0
+    values = start_values(cli)
+    assert values["DEPLOY_COMMAND"] == "status"
+    assert (values["ARGOCD_APP"], values["ARGOCD_REVISION"], values["ARGOCD_TIMEOUT"]) == ("platform", COMMIT, "900")
+
+
+def test_unregister_run_passes_the_step(archive_dir: Path, cli: FakeCli, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(archive_dir / "summary.md"))
+    fake_world(cli, "SUCCEEDED")
+    assert rdb.main(["run", "--env", "dev", "--command", "unregister", "--step", "root"]) == 0
+    assert start_values(cli)["UNREGISTER_STEP"] == "root"
+
+
+def test_register_run_takes_the_commit_from_the_archive_and_never_logs_values(
     archive_dir: Path, cli: FakeCli, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     summary = archive_dir / "summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
-    for name, value in DEPLOY_ENV.items():
+    for name, value in REGISTER_ENV.items():
         monkeypatch.setenv(name, value)
     fake_world(cli, "SUCCEEDED")
-    assert rdb.main(deploy_args()) == 0
-    start = cli.called("codebuild start-build")[0]
-    values = {o["name"]: o["value"] for o in json.loads(start[start.index("--environment-variables-override") + 1])}
-    assert values["IMAGE_DIGEST"] == DIGEST and values["DEPLOY_COMMAND"] == "deploy"
-    assert values["WEB_ORIGIN"] == DEPLOY_ENV["WEB_ORIGIN"] and "WAF_ACL_ARN" not in values
+    cli.on("git status", Reply(""))
+    cli.on("git -C", lambda c: Reply("" if c[3] == "status" else COMMIT + "\n"))
+    argv = ["run", "--env", "dev", "--command", "register"]
+    for name in REGISTER_NAMES:
+        argv += ["--pass", name]
+    assert rdb.main(argv) == 0
+    values = start_values(cli)
+    assert values["SOURCE_COMMIT"] == COMMIT and values["DEPLOY_COMMAND"] == "register"
+    assert values["CONNECTION_PARAMETER"] == REGISTER_ENV["CONNECTION_PARAMETER"] and "WAF_ACL_PARAMETER" not in values
     out = capsys.readouterr().out + summary.read_text(encoding="utf-8")
-    assert DIGEST in out  # the digest is public and goes to the summary
     for private in ("exampleclientid123", "us-east-2_ExamplePool", "page.example.invalid", "123456789012"):
         assert private not in out
 
 
-def test_empty_required_value_stops_before_anything_is_uploaded(
+def test_register_stops_when_the_archived_folders_differ_from_the_commit(
     archive_dir: Path, cli: FakeCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    for name, value in {**DEPLOY_ENV, "COGNITO_USER_POOL_ID": ""}.items():
+    for name, value in REGISTER_ENV.items():
         monkeypatch.setenv(name, value)
     fake_world(cli, "SUCCEEDED")
-    assert rdb.main(deploy_args()) == 1
+    cli.on("git -C", lambda c: Reply(" M scripts/x.sh\n" if c[3] == "status" else COMMIT))
+    argv = ["run", "--env", "dev", "--command", "register"]
+    for name in REGISTER_NAMES:
+        argv += ["--pass", name]
+    assert rdb.main(argv) == 1
     assert not cli.called("s3 cp") and not cli.called("codebuild start-build")
 
 
-def test_source_archive_includes_the_chart_and_is_deterministic(archive_dir: Path) -> None:
+def test_an_empty_required_value_stops_before_anything_is_uploaded(
+    archive_dir: Path, cli: FakeCli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in {**REGISTER_ENV, "COGNITO_USER_POOL_ID": ""}.items():
+        monkeypatch.setenv(name, value)
+    fake_world(cli, "SUCCEEDED")
+    argv = ["run", "--env", "dev", "--command", "register"]
+    for name in REGISTER_NAMES:
+        argv += ["--pass", name]
+    assert rdb.main(argv) == 1
+    assert not cli.called("s3 cp") and not cli.called("codebuild start-build")
+
+
+def test_source_archive_includes_gitops_without_its_tests_and_is_deterministic(archive_dir: Path) -> None:
     first_path, first = rdb.build_archive(target=archive_dir / "a.zip")
     names = zipfile.ZipFile(first_path).namelist()
-    assert "chart/Chart.yaml" in names and "scripts/helm_deploy.sh" in names
-    assert not any(n.startswith("chart/tests") for n in names)
+    assert "chart/Chart.yaml" in names and "gitops/root/Chart.yaml" in names
+    assert not any(n.startswith(("chart/tests", "gitops/tests")) for n in names)
+    assert "scripts/helm_deploy.sh" not in names
     assert rdb.build_archive(target=archive_dir / "b.zip")[1] == first

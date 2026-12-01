@@ -34,6 +34,15 @@ def steps(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 ALL = sorted(path.name for path in WORKFLOWS.glob("*.yml"))
+DEPLOY_SECRETS = {
+    "ROLE_ARN",
+    "AWS_ACCOUNT_ID",
+    "SUPPORT_EMAIL",
+    "ARGOCD_IDC_INSTANCE_ARN",
+    "ARGOCD_CONNECTION_ARN",
+    "ARGOCD_ADMIN_IDENTITY_ID",
+    "GITOPS_APP_PRIVATE_KEY",
+}
 
 
 @pytest.mark.parametrize("name", ALL)
@@ -53,7 +62,7 @@ def test_deploy_dev_is_manual_only_and_serialised() -> None:
     assert deploy["uses"] == "./.github/workflows/deploy.yml"
     assert deploy["with"] == {"environment": "dev", "ignore_nat_window": "${{ inputs.ignore_nat_window }}"}
     # secrets are passed one by one (never `inherit`), so a new secret is never exposed by accident
-    assert set(deploy["secrets"]) == {"ROLE_ARN", "AWS_ACCOUNT_ID", "SUPPORT_EMAIL"}
+    assert set(deploy["secrets"]) == DEPLOY_SECRETS
 
 
 def test_there_is_no_prod_destroy_workflow() -> None:
@@ -82,9 +91,9 @@ def test_deploy_runs_the_guards_in_order_and_builds_after_the_stacks() -> None:
         "aws sts get-caller-identity",
         'iac_owner_guard.py check --tool cloudformation --env "$ENVIRONMENT"',
         "package_rotation.py",
-        'cfn_deploy.py deploy --env "$ENVIRONMENT" --through storage\n',
+        'cfn_deploy.py deploy --env "$ENVIRONMENT" --through "$THROUGH_UNIT"\n',
         'run_deploy_build.py run --env "$ENVIRONMENT" --command addons',
-        'run_deploy_build.py run --env "$ENVIRONMENT" --command deploy',
+        'run_deploy_build.py run --env "$ENVIRONMENT" --command register',
         "discover_targets.py --cluster-name",
         'cfn_deploy.py deploy --env "$ENVIRONMENT" --only',
     ]
@@ -222,20 +231,22 @@ def test_deploy_builds_pushes_and_deploys_in_order() -> None:
         "Verify target AWS account",
         "NAT window preflight",
         "Owner guard (CloudFormation only)",
-        "Deploy the stacks (security through storage)",
+        "Deploy the stacks (security through argocd)",
         "Install the cluster add-ons (CodeBuild, command addons)",
         "Set up QEMU (arm64)",
         "Set up Docker Buildx",
         "Log in to the image registry (ECR)",
         "Build and push the image (immutable tag, digest)",
-        "Deploy the release (CodeBuild, command deploy)",
+        "Check that the archived commit exists in the repository",
+        "Register the environment with Argo CD (CodeBuild, command register)",
+        "Keep the recording scripts for the recording jobs",
         "Discover the alarm dimensions and build the reminder",
         "Deploy the alarms stack",
         "Deployment summary",
     ]
     positions = [step_index(workflow, name) for name in order]
     assert positions == sorted(positions)
-    assert workflow["env"]["LAST_UNIT"] == "alarms"
+    assert workflow["env"]["LAST_UNIT"] == "alarms" and workflow["env"]["THROUGH_UNIT"] == "argocd"
     assert set(triggers(load("deploy-dev.yml"))) == {"workflow_dispatch"}
 
 
@@ -255,34 +266,46 @@ def test_image_push_uses_buildx_arm64_ecr_login_and_an_immutable_tag() -> None:
     assert "f87e5991a6d7451dcb8d9637bfbc97413f497069" in uses["docker/setup-buildx-action"]
 
 
-def test_release_is_deployed_by_digest_with_allow_listed_overrides() -> None:
+def test_registration_passes_names_and_plain_values_only() -> None:
     workflow = load("deploy.yml")
-    step = next(s for s in steps(workflow) if s.get("name") == "Deploy the release (CodeBuild, command deploy)")
+    step = next(
+        s
+        for s in steps(workflow)
+        if s.get("name") == "Register the environment with Argo CD (CodeBuild, command register)"
+    )
     run = step["run"]
-    assert "--command deploy" in run
+    assert "--command register" in run
     for name in (
-        "IMAGE_DIGEST",
-        "RUN_ID",
+        "GITHUB_ORGANIZATION",
+        "CONFIG_REPOSITORY_NAME",
+        "CONNECTION_PARAMETER",
+        "WAF_ACL_PARAMETER",
         "WEB_ORIGIN",
         "COGNITO_USER_POOL_ID",
         "COGNITO_APP_CLIENT_ID",
-        "INGEST_QUEUE_URL",
-        "INGEST_BUCKET",
-        "ACCESS_LOG_BUCKET",
+        "AWS_REGION",
     ):
         assert f"--pass {name}" in run
-    assert step["env"]["RUN_ID"] == "r${{ github.run_id }}"
     assert step["env"]["COGNITO_USER_POOL_ID"] == "${{ vars.COGNITO_USER_POOL_ID }}"
-    assert step["env"]["WAF_ACL_ARN"] == "${{ inputs.environment == 'prod' && vars.WAF_ACL_ARN || '' }}"
-    assert "ACCESS_LOG_BUCKET" not in step["env"]
-    # the three storage values are read from the stack outputs and masked before they are passed on
-    for key, variable in (
-        ("IngestQueueUrl", "INGEST_QUEUE_URL"),
-        ("IngestBucketName", "INGEST_BUCKET"),
-        ("AlbLogBucketName", "ACCESS_LOG_BUCKET"),
-    ):
-        assert f"--unit storage --key {key}" in run and f'echo "::add-mask::${variable}"' in run
-    assert "IMAGE_TAG" not in run
+    # no stack output, queue URL, digest or ARN travels in an override: the build reads them by name
+    for forbidden in ("--unit storage", "IMAGE_DIGEST", "ARN", "QUEUE", "add-mask"):
+        assert forbidden not in run
+    assert "--command deploy" not in "\n".join(s.get("run", "") for s in steps(workflow))
+
+
+def test_argocd_inputs_are_checked_before_aws_and_resolved_after_the_account_check() -> None:
+    workflow = load("deploy.yml")
+    names = [s.get("name") for s in steps(workflow)]
+    check = {s.get("name"): s for s in steps(workflow)}["Check the Argo CD inputs"]
+    assert check["run"] == 'python scripts/argocd_inputs.py check --env "$ENVIRONMENT"'
+    for variable in ("ARGOCD_IDC_INSTANCE_ARN", "ARGOCD_IDC_REGION", "ARGOCD_ADMIN_IDENTITY_ID", "GITOPS_APP_ID"):
+        assert variable in check["env"]
+    assert check["env"]["GITOPS_APP_PRIVATE_KEY_SET"] == "${{ secrets.GITOPS_APP_PRIVATE_KEY != '' }}"  # never the key
+    assert names.index("Check the Argo CD inputs") < names.index("Configure AWS Credentials")
+    assert names.index("Verify target AWS account") < names.index("Resolve the Argo CD connection")
+    assert names.index("Resolve the Argo CD connection") < names.index("Deploy the stacks (security through argocd)")
+    stacks = {s.get("name"): s for s in steps(workflow)}["Deploy the stacks (security through argocd)"]
+    assert stacks["env"]["CFN_PARAM_ArgoCdAdminIdentityId"] == "${{ secrets.ARGOCD_ADMIN_IDENTITY_ID }}"
 
 
 def test_configuration_check_fails_early_on_empty_cognito_variables_and_web_origin() -> None:
@@ -312,7 +335,7 @@ def test_alarms_are_deployed_alone_after_the_release_with_the_discovered_dimensi
     assert 'reminder_message.py --env "$ENVIRONMENT" --cluster-name "$cluster" --github-env "$GITHUB_ENV"' in discover
     assert "--unit cluster --key ClusterName" in discover
     # the first deployment stops before the alarms (their dimensions do not exist yet); the second one is --only
-    assert "--through storage" in by_name["Deploy the stacks (security through storage)"]["run"]
+    assert '--through "$THROUGH_UNIT"' in by_name["Deploy the stacks (security through argocd)"]["run"]
     alarms_run = by_name["Deploy the alarms stack"]["run"].strip()
     assert alarms_run == 'python scripts/cfn_deploy.py deploy --env "$ENVIRONMENT" --only "$LAST_UNIT"'
 
@@ -329,6 +352,22 @@ def test_destroy_runs_the_uninstall_flow_inside_the_single_destroy_step() -> Non
     names = [s.get("name") for s in steps(workflow)]
     assert names.index("Plan the destruction (CloudFormation)") < names.index("Destroy (CloudFormation)")
     assert "PLACEHOLDER" not in (WORKFLOWS / "destroy-dev.yml").read_text(encoding="utf-8")
+
+
+def test_the_leftover_check_gets_the_identity_center_region_and_the_connection_name_but_no_value_of_either() -> None:
+    step = {s.get("name"): s for s in steps(load("destroy-dev.yml"))}["Verify nothing is left behind"]
+    assert step["env"]["ARGOCD_IDC_REGION"] == "${{ vars.ARGOCD_IDC_REGION }}"
+    assert "--idc-region" in step["run"] and "--connection-parameter" in step["run"]
+    assert "${{ secrets." not in step["run"] and "${{" not in step["run"]
+
+
+def test_destroy_never_references_the_configuration_repository_and_reads_the_connection_only_in_the_check() -> None:
+    workflow = load("destroy-dev.yml")
+    for step in steps(workflow):
+        code = "\n".join(str(step.get(key, "")) for key in ("run", "env", "with"))
+        assert not re.search(r"GITOPS|codeconnections|CONFIG_REPO|CONFIG_REPOSITORY", code, re.I), step.get("name")
+        if step.get("name") not in ("Verify nothing is left behind", "Validate environment configuration"):
+            assert "connection" not in code.lower(), step.get("name")
 
 
 def test_destroy_ends_with_the_deregistration_notice_only_in_destroy_mode() -> None:
@@ -361,7 +400,9 @@ def test_deploy_prod_gate_order_ci_then_dry_run_then_apply() -> None:
     for name in ("plan", "apply"):
         assert jobs[name]["uses"] == "./.github/workflows/deploy.yml"
         assert jobs[name]["with"]["environment"] == "prod"
-        assert set(jobs[name]["secrets"]) == {"ROLE_ARN", "AWS_ACCOUNT_ID", "SUPPORT_EMAIL"}  # never `inherit`
+    assert set(jobs["apply"]["secrets"]) == DEPLOY_SECRETS  # never `inherit`
+    # the dry run never records: only the apply call hands over the write-capable App key
+    assert set(jobs["plan"]["secrets"]) == DEPLOY_SECRETS - {"GITOPS_APP_PRIVATE_KEY"}
     assert jobs["plan"]["with"]["dry_run"] is True and jobs["apply"]["with"]["dry_run"] is False
     assert "ignore_nat_window" not in jobs["apply"]["with"]  # the NAT window does not apply to prod
 
@@ -378,30 +419,35 @@ def test_dry_run_steps_run_before_and_apply_steps_are_skipped_in_a_dry_run() -> 
     by_name = {step.get("name"): step for step in steps(workflow)}
     dry = by_name["Dry run of the stacks, change sets without executing (plan only)"]
     assert dry["if"] == "${{ inputs.dry_run }}"
-    assert dry["run"].endswith('deploy --env "$ENVIRONMENT" --through storage --dry-run')
+    assert dry["run"].endswith('deploy --env "$ENVIRONMENT" --through "$THROUGH_UNIT" --dry-run')
     version = by_name["Check the Kubernetes version (plan only)"]
     assert version["run"] == 'python scripts/eks_latest_version.py --env "$ENVIRONMENT"'
     names = [step.get("name") for step in steps(workflow)]
     assert names.index("Owner guard (CloudFormation only)") < names.index(dry["name"])
     assert names.index("Verify target AWS account") < names.index(dry["name"])
     assert names.index("Validate environment configuration") < names.index("Configure AWS Credentials")
-    # everything after the dry run steps changes something and is skipped in a dry run
-    after = names[names.index("Deploy the stacks (security through storage)") :]
-    for name in after:
-        condition = by_name[name]["if"]
-        assert "!inputs.dry_run" in condition, name
+    # everything after the dry run steps changes something and is skipped in a dry run; so are the jobs after the first
+    deploy_names = [step.get("name") for step in workflow["jobs"]["deploy"]["steps"]]
+    for name in deploy_names[deploy_names.index("Deploy the stacks (security through argocd)") :]:
+        assert "!inputs.dry_run" in by_name[name]["if"], name
+    for job in ("gitops", "finish"):
+        assert "!inputs.dry_run" in workflow["jobs"][job]["if"], job
     # no other step may execute a change set or deploy
     for step in steps(workflow):
         if "--dry-run" in step.get("run", ""):
             continue
         if re.search(r"cfn_deploy.py deploy|run_deploy_build.py run|--push", step.get("run", "")):
-            assert "!inputs.dry_run" in step["if"], step["name"]
+            assert "!inputs.dry_run" in step.get("if", "") or "!inputs.dry_run" in job_of(workflow, step)["if"], step[
+                "name"
+            ]
 
 
 def test_validation_fails_closed_for_prod_before_aws_is_touched() -> None:
     workflow = load("deploy.yml")
     step = next(s for s in steps(workflow) if s.get("name") == "Validate environment configuration")
-    assert "WAF_ACL_ARN_VAR" in step["env"] and '[ "$ENVIRONMENT" = "prod" ]' in step["run"]
+    assert (
+        "WAF_ACL_ARN_VAR" not in step["env"]
+    )  # the web ACL is read by its parameter name (argocd_inputs.py checks it)
     for secret in ("ROLE_ARN", "AWS_ACCOUNT_ID", "SUPPORT_EMAIL"):
         assert step["env"][f"{secret}_SET"] == "${{ secrets." + secret + " != '' }}"
     assert "missing" in step["run"] and step["run"].rstrip().endswith('[ "$missing" -eq 0 ] || exit 1')
@@ -427,3 +473,240 @@ def test_prod_account_check_and_account_ids_stay_masked() -> None:
     step = next(s for s in steps(load("deploy.yml")) if s.get("name") == "Verify target AWS account")
     assert "$ENVIRONMENT GitHub environment" in step["run"]
     assert "::add-mask::$ACTUAL_ACCOUNT" in step["run"]
+
+
+def test_ci_chart_job_validates_the_argo_cd_definitions() -> None:
+    ci = load("ci.yml")
+    chart_steps = ci["jobs"]["chart"]["steps"]
+    runs = "\n".join(step.get("run", "") for step in chart_steps)
+    assert "helm lint gitops/root" in runs and "for env in dev prod" in runs
+    assert "gitops/root/values-${env}.yaml" in runs and "gitops/tests/fixtures/config/eks/${env}/values.yaml" in runs
+    guard = next(s for s in chart_steps if "pytest gitops/tests" in s.get("run", ""))
+    assert "-rs" in guard["run"] and "skipped" in guard["run"] and "exit 1" in guard["run"]
+    assert "ruff check --config src/scheduler/pyproject.toml gitops/tests" in runs
+    assert "ruff format --config src/scheduler/pyproject.toml --check gitops/tests" in runs
+    assert "mypy --config-file src/scheduler/pyproject.toml gitops/tests" in runs
+
+
+def test_ci_checks_the_migrations_sql_and_types_the_script() -> None:
+    ci = load("ci.yml")
+    iac_steps = ci["jobs"]["iac"]["steps"]
+    iac_runs = "\n".join(step.get("run", "") for step in iac_steps)
+    check = next(s for s in iac_steps if s.get("name") == "Migrations contain only transactional SQL")
+    assert check["run"].strip() == "python scripts/check_migrations_sql.py"
+    assert "continue-on-error" not in check
+    assert "scripts/redaction.py scripts/release_record.py scripts/argocd_inputs.py scripts/tests" in iac_runs
+
+
+# --------------------------------------------------------------------------- Argo CD path (spec 002, I5.3)
+TOKEN_ACTION = "actions/create-github-app-token"
+RECORD_JOBS = ("record-controller", "record-release")
+STATUS_JOBS = ("status-platform", "status-calculator")
+
+
+def test_the_recording_lane_runs_in_one_group_per_configuration_repository() -> None:
+    jobs = load("deploy.yml")["jobs"]
+    lane = jobs["gitops"]
+    assert lane["uses"] == "./.github/workflows/deploy-gitops.yml" and lane["needs"] == "deploy"
+    group = lane["concurrency"]
+    assert group["cancel-in-progress"] is False
+    # one repository per environment: the group carries it, so the runs of one environment stay serialized
+    assert "config_repository" in group["group"] and "github_organization" in group["group"]
+    assert "environment" not in group["group"]
+    assert jobs["finish"]["needs"] == "gitops"
+    assert set(lane["secrets"]) == {"ROLE_ARN", "AWS_ACCOUNT_ID", "GITOPS_APP_PRIVATE_KEY"}
+    assert lane["secrets"] != "inherit"
+
+
+def test_the_gitops_app_credentials_are_read_only_in_jobs_that_declare_an_environment() -> None:
+    reads = re.compile(r"\b(?:vars\.GITOPS_APP_ID|secrets\.GITOPS_APP_PRIVATE_KEY)\b")
+    for name in ALL:
+        for job_name, job in load(name).get("jobs", {}).items():
+            if reads.search(json.dumps({key: value for key, value in job.items() if key != "secrets"})):
+                assert "environment" in job, (
+                    f"{name}: job {job_name} reads the GitOps App credentials without an environment"
+                )
+            if "uses" in job and "GITOPS_APP_ID" in json.dumps(job):
+                pytest.fail(
+                    f"{name}: job {job_name} hands the App id to a called workflow; it is an environment variable"
+                )
+
+
+def test_the_gitops_app_key_is_declared_and_passed_by_name_never_inherited() -> None:
+    key = "GITOPS_APP_PRIVATE_KEY"
+    # deploy.yml also serves the prod dry run, which never receives the key (C6): it stays optional there
+    optional_for_the_dry_run = {"deploy.yml"}
+    readers: set[str] = set()
+    for name in ALL:
+        workflow = load(name)
+        declared = (triggers(workflow).get("workflow_call") or {}).get("secrets") or {}
+        if re.search(rf"secrets\.{key}\b", (WORKFLOWS / name).read_text(encoding="utf-8")) and declared:
+            readers.add(name)
+            assert key in declared, f"{name}: workflow_call reads the App key without declaring it"
+            required = (declared[key] or {}).get("required") is True
+            assert required != (name in optional_for_the_dry_run), f"{name}: unexpected required flag on the App key"
+        for job_name, job in workflow.get("jobs", {}).items():
+            assert job.get("secrets") != "inherit", f"{name}: job {job_name} uses secrets: inherit"
+    assert readers == {"deploy.yml", "deploy-gitops.yml"}
+    passing = {
+        (name, job_name)
+        for name in ALL
+        for job_name, job in load(name).get("jobs", {}).items()
+        if isinstance(job.get("secrets"), dict) and key in job["secrets"]
+    }
+    assert passing == {
+        ("deploy-dev.yml", "deploy"),
+        ("deploy-prod.yml", "apply"),
+        ("deploy.yml", "gitops"),
+    }
+    for name, job_name in passing:
+        assert load(name)["jobs"][job_name]["secrets"][key] == f"${{{{ secrets.{key} }}}}"
+
+
+def test_the_lane_orders_record_wait_record_wait() -> None:
+    jobs = load("deploy-gitops.yml")["jobs"]
+    assert list(jobs) == ["record-controller", "status-platform", "record-release", "status-calculator"]
+    assert jobs["status-platform"]["needs"] == "record-controller"
+    assert (
+        jobs["record-release"]["needs"] == "status-platform"
+    )  # a failed platform wait stops before the release is recorded
+    assert jobs["status-calculator"]["needs"] == "record-release"
+    platform = jobs["status-platform"]["steps"][-1]["run"]
+    calculator = jobs["status-calculator"]["steps"][-1]["run"]
+    assert "--app platform" in platform and "needs.record-controller.outputs" in str(
+        jobs["status-platform"]["steps"][-1]
+    )
+    assert "--app calculator" in calculator and "needs.record-release.outputs" in str(
+        jobs["status-calculator"]["steps"][-1]
+    )
+
+
+@pytest.mark.parametrize("job", RECORD_JOBS)
+def test_recording_jobs_have_no_permission_and_a_pinned_token_action(job: str) -> None:
+    workflow = load("deploy-gitops.yml")
+    assert workflow["permissions"] == {}
+    spec = workflow["jobs"][job]
+    assert spec["permissions"] == {}
+    assert spec["environment"] == "${{ inputs.environment }}"  # the same GitHub environment as the deployment
+    token = next(step for step in spec["steps"] if step.get("uses", "").startswith(TOKEN_ACTION))
+    assert SHA_PINNED.match(token["uses"])
+    assert token["with"]["private-key"] == "${{ secrets.GITOPS_APP_PRIVATE_KEY }}"
+    guard = spec["steps"][[s.get("uses", "") for s in spec["steps"]].index(token["uses"]) - 1]
+    assert "GITOPS_APP_PRIVATE_KEY" in guard["run"] and "exit 1" in guard["run"]  # a clear message before the action
+    assert guard["env"] == {"GITOPS_APP_PRIVATE_KEY_SET": "${{ secrets.GITOPS_APP_PRIVATE_KEY != '' }}"}
+    assert token["with"]["repositories"] == "${{ inputs.config_repository }}"  # the token reaches one repository
+    assert token["with"]["permission-contents"] == "write"
+    clones = [step for step in spec["steps"] if step.get("uses", "").startswith("actions/checkout")]
+    assert [c["with"]["repository"] for c in clones] == [
+        "${{ inputs.github_organization }}/${{ inputs.config_repository }}"
+    ]
+    assert clones[0]["with"]["persist-credentials"] is False
+    record = next(step for step in spec["steps"] if "release_record.py" in step.get("run", ""))
+    assert record["env"]["GITOPS_TOKEN"] == "${{ steps.app.outputs.token }}"
+
+
+def test_the_private_key_appears_only_in_the_token_step_and_never_in_run() -> None:
+    for name in ALL:
+        text = (WORKFLOWS / name).read_text(encoding="utf-8")
+        for step in steps(load(name)):
+            holds = "GITOPS_APP_PRIVATE_KEY" in str(step.get("env", "")) + str(step.get("with", "")) + step.get(
+                "run", ""
+            )
+            if name == "deploy-gitops.yml" and step.get("uses", "").startswith(TOKEN_ACTION):
+                assert str(step["with"]).count("GITOPS_APP_PRIVATE_KEY") == 1 and "run" not in step
+            elif name == "deploy-gitops.yml" and step.get("name") == "Check that the GitHub App key is present":
+                assert set(step["env"]) == {"GITOPS_APP_PRIVATE_KEY_SET"} and "${{" not in step["run"]
+            elif name == "deploy.yml" and step.get("name") == "Check the Argo CD inputs":
+                assert "GITOPS_APP_PRIVATE_KEY_SET" in str(step["env"]) and "GITOPS_APP_PRIVATE_KEY" not in step["run"]
+            else:
+                assert not holds, f"{name}: {step.get('name')}"
+        assert "toJSON(secrets)" not in text
+
+
+@pytest.mark.parametrize("name", ALL)
+def test_no_workflow_inherits_secrets(name: str) -> None:
+    workflow = load(name)
+    assert "secrets: inherit" not in (WORKFLOWS / name).read_text(encoding="utf-8")
+    for job in workflow["jobs"].values():
+        assert job.get("secrets") != "inherit"
+
+
+def test_status_jobs_wait_within_the_build_budget() -> None:
+    import run_deploy_build as rdb
+
+    workflow = load("deploy-gitops.yml")
+    for key in ("PLATFORM_WAIT_SECONDS", "CALCULATOR_WAIT_SECONDS"):
+        assert 0 < int(workflow["env"][key]) <= rdb.STATUS_TIMEOUT_MAX_SECONDS
+    for job in STATUS_JOBS:
+        spec = workflow["jobs"][job]
+        assert spec["permissions"] == {"id-token": "write", "contents": "read"}
+        assert "release_record" not in str(spec) and "GITOPS" not in str(spec)  # the status jobs never touch Git
+
+
+def test_the_controller_version_is_one_exact_version_and_the_tools_are_kept_for_the_recording_jobs() -> None:
+    keep = next(
+        s for s in steps(load("deploy.yml")) if s.get("name") == "Keep the recording scripts for the recording jobs"
+    )
+    assert SHA_PINNED.match(keep["uses"]) and keep["if"] == "${{ !inputs.dry_run }}"
+    assert set(keep["with"]["path"].split()) == {
+        "scripts/release_record.py",
+        "scripts/redaction.py",
+        "chart-addons/aws-load-balancer-controller.version",
+    }
+    for job in RECORD_JOBS:
+        download = load("deploy-gitops.yml")["jobs"][job]["steps"][0]
+        assert (
+            download["uses"].startswith("actions/download-artifact@")
+            and download["with"]["name"] == keep["with"]["name"]
+        )
+
+
+def job_of(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
+    return next(job for job in workflow["jobs"].values() if step in job.get("steps", []))
+
+
+def test_account_and_identity_center_values_are_secrets_so_that_step_logs_mask_them() -> None:
+    check = next(s for s in steps(load("deploy.yml")) if s.get("name") == "Check the Argo CD inputs")
+    for name in ("ARGOCD_IDC_INSTANCE_ARN", "ARGOCD_CONNECTION_ARN", "ARGOCD_ADMIN_IDENTITY_ID"):
+        assert check["env"][name] == "${{ secrets." + name + " }}"
+    for text in ((WORKFLOWS / name).read_text(encoding="utf-8") for name in ALL):
+        assert "vars.ARGOCD_IDC_INSTANCE_ARN" not in text and "vars.ARGOCD_CONNECTION_ARN" not in text
+
+
+def test_a_canceled_waiting_run_leaves_nothing_recorded_and_no_later_job_runs() -> None:
+    workflow = load("deploy.yml")
+    lane, finish = workflow["jobs"]["gitops"], workflow["jobs"]["finish"]
+    assert lane["concurrency"]["cancel-in-progress"] is False
+    assert finish["needs"] == "gitops" and "always()" not in finish["if"]  # a canceled lane never reaches the alarms
+    assert "Canceled" in (WORKFLOWS / "deploy.yml").read_text(encoding="utf-8")  # the behavior is documented in place
+
+
+def test_the_controller_version_file_matches_the_policy_reference_and_the_values_header() -> None:
+    version = (REPO / "chart-addons" / "aws-load-balancer-controller.version").read_text(encoding="utf-8")
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\n", version)
+    exact = version.strip()
+    cluster = (REPO / "templates" / "cluster.yaml").read_text(encoding="utf-8")
+    assert f"reference policy v{exact}" in cluster
+    values = (REPO / "chart-addons" / "aws-load-balancer-controller.values.yaml").read_text(encoding="utf-8")
+    assert f"aws-load-balancer-controller {exact}, app v{exact}" in values.splitlines()[0]
+    gitops = load("deploy-gitops.yml")
+    assert "LBC_CHART_VERSION" not in gitops["env"]
+    record = next(s for s in gitops["jobs"]["record-controller"]["steps"] if "release_record.py" in s.get("run", ""))
+    assert "tools/chart-addons/aws-load-balancer-controller.version" in record["run"]
+    keep = next(
+        s for s in steps(load("deploy.yml")) if s.get("name") == "Keep the recording scripts for the recording jobs"
+    )
+    assert "chart-addons/aws-load-balancer-controller.version" in keep["with"]["path"]
+
+
+def test_the_status_jobs_do_not_persist_credentials_and_outlast_the_build_queue() -> None:
+    jobs = load("deploy-gitops.yml")["jobs"]
+    for name in STATUS_JOBS:
+        checkout = next(s for s in jobs[name]["steps"] if s.get("uses", "").startswith("actions/checkout"))
+        assert checkout["with"]["persist-credentials"] is False
+        assert jobs[name]["timeout-minutes"] >= 40  # the helper waits up to 45 minutes for a queued build
+
+
+def test_the_summary_says_the_load_balancer_address_is_new() -> None:
+    step = next(s for s in steps(load("deploy.yml")) if s.get("name") == "Deployment summary")
+    assert "load balancer address is new" in step["run"] and "shared-resources" in step["run"]

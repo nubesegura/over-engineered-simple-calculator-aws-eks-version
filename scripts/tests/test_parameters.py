@@ -54,7 +54,34 @@ def test_production_controls_are_on_and_dev_is_cheap() -> None:
     assert prod["EnableDbLogExports"] == "true" and dev["EnableDbLogExports"] == "false"
     assert prod["ForceDestroyData"] == "false" and dev["ForceDestroyData"] == "true"
     assert int(prod["LogRetentionDays"]) == 90 and int(prod["AlbLogRetentionDays"]) >= 90
-    assert prod["WafAclArn"] == "" and dev["WafAclArn"] == ""  # the ARN is injected (WAF_ACL_ARN), never committed
+    assert "WafAclArn" not in prod and "WafAclArn" not in dev  # the ARN is read from SSM by name
+    assert dev["WafAclParameterName"] == "" and prod["WafAclParameterName"].startswith("/")  # prod only
+
+
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_baseline_connection_parameter_name_is_a_path_not_a_value(env: str) -> None:
+    name = load(env)["Parameters"]["BaselineConnectionParameterName"]
+    assert name.startswith("/") and "arn:" not in name and not any(c.isdigit() and len(name) == 12 for c in name)
+
+
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_argocd_parameters_are_names_only_and_the_identity_center_values_stay_out(env: str) -> None:
+    parameters = load(env)["Parameters"]
+    assert parameters["GitHubOrganization"] and parameters["ConfigRepositoryName"]
+    for secret in ("IdcInstanceArn", "IdcRegion", "ArgoCdAdminIdentityId", "CodeConnectionArn"):
+        assert secret not in parameters  # they arrive as CFN_PARAM_<Name> from GitHub environment values
+
+
+def test_each_environment_names_its_own_configuration_repository() -> None:
+    expected = {
+        "dev": "over-engineered-simple-calculator-gitops",
+        "prod": "over-engineered-simple-calculator-gitops-prod",
+    }
+    names = {env: load(env)["Parameters"]["ConfigRepositoryName"] for env in expected}
+    assert names == expected
+    assert len(set(names.values())) == 2
+    for env in expected:
+        assert names[env] != load(env)["Tags"]["repo-name"]  # never this repository
 
 
 def test_stacks_list_has_the_agreed_order_and_names() -> None:
@@ -70,7 +97,8 @@ def test_stacks_list_has_the_agreed_order_and_names() -> None:
         "deploy",
     ]
     # storage is deployed after the cluster because it owns the ingestion pod identity association
-    order += ["bastion", "storage", "alarms"]
+    # argocd follows storage (spec 002): the capability needs the cluster and the alerts topic, and nothing needs it
+    order += ["bastion", "storage", "argocd", "alarms"]
     for env, entries in stacks["environments"].items():
         assert [e["unit"] for e in entries] == order
         for entry in entries:

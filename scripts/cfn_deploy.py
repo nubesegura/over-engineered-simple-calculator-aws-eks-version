@@ -12,14 +12,15 @@ Commands:
                                                         execute change sets, print outputs and summary;
                                                         --through stops the list after that unit; --only
                                                         deploys that unit alone (the alarms stack, after the
-                                                        Helm step has created the load balancer);
+                                                        calculator Application has created the load balancer);
                                                         --dry-run creates and checks the change sets with the
                                                         same guard but never executes them (the entry gate of
                                                         prod); the change sets are deleted afterwards
     output   --env dev --unit cluster --key ClusterName print one stack output
-    destroy  --env dev --mode plan|destroy              list, or uninstall the Helm releases through the build
-                                                        project, wait for the load balancer, remove the SSM
-                                                        registration and delete the stacks in reverse order
+    destroy  --env dev --mode plan|destroy              list, or run the unregister builds (root, calculator,
+                                                        autoscaler, platform, leftovers), wait for the load
+                                                        balancer, remove the SSM registration, delete the argocd
+                                                        stack and then the others in reverse order
     params   --env dev --unit scheduler                 print the parameters a stack would receive
 
 Parameter values come from parameters/<env>.json (the only place with environment values). SUPPORT_EMAIL
@@ -50,6 +51,8 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+from redaction import redact
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STACKS_FILE = REPO_ROOT / "templates" / "stacks.json"
@@ -82,6 +85,16 @@ NAT_NOTE = (
 SHARED_RESOURCES_LINE = (
     "Next step in shared-resources: run Deploy DEV there so Route 53 reads the API backend registry again "
     "(the load balancer DNS name changes whenever the environment is recreated)."
+)
+
+
+CAPABILITY_TYPE = "AWS::EKS::Capability"
+CAPABILITY_REPLACEMENT_PROCEDURE = (
+    "The Argo CD capability would be replaced (a create-only property changed). CloudFormation deletes the old "
+    "capability before it creates the new one: Argo CD is unavailable until the new one is ACTIVE (the workloads keep "
+    "running). Procedure (design 8.7): 1. the owner approves the replacement; 2. delete the argocd stack; 3. deploy "
+    "again: a preflight removes an access entry that the old capability role left behind, the stack is created and "
+    "the environment is registered again."
 )
 
 
@@ -358,6 +371,54 @@ def change_set_name(run_id: str, attempt: str, unit: str) -> str:
     return safe[:128]
 
 
+def capability_replaced(changes: list[dict[str, Any]]) -> bool:
+    """True when the change set replaces the Argo CD capability (the guard stops on it with a procedure)."""
+    return any(
+        c.get("ResourceChange", {}).get("ResourceType") == CAPABILITY_TYPE
+        and c.get("ResourceChange", {}).get("Replacement") in ("True", "Conditional")
+        for c in changes
+    )
+
+
+def remove_leftover_access_entry(env: str) -> None:
+    """Delete the access entry of the capability role that an earlier capability left behind (design 8.7).
+
+    Idempotent: a missing cluster or a cluster without the entry is fine. Any other error (for example AccessDenied)
+    stops the run with the redacted message, so a missing permission is not mistaken for "nothing to remove".
+    """
+    parameters = load_parameters(env)["Parameters"]
+    role_name = f"iamr-{parameters['RegionCode']}-{parameters['Context']}-eks-argocd-{env}"
+    cluster_stack = find_entry(env, "cluster")["stack"]
+    if stack_status(cluster_stack) is None:
+        print("No cluster stack: no leftover access entry to remove")
+        return
+    cluster = stack_outputs(cluster_stack).get("ClusterName", "")
+    if not cluster:
+        print("The cluster stack has no cluster name: no leftover access entry to remove")
+        return
+    listed = run(["aws", "eks", "list-access-entries", "--cluster-name", cluster, "--output", "json"], check=False)
+    if listed.returncode != 0:
+        if "ResourceNotFoundException" in listed.stderr:
+            print("The cluster does not exist: no leftover access entry to remove")
+            return
+        raise DeployError(f"cannot list the access entries of the cluster: {redact(listed.stderr.strip())}")
+    try:
+        principals = [str(p) for p in json.loads(listed.stdout).get("accessEntries", [])]
+    except (ValueError, AttributeError) as exc:
+        raise DeployError("the list of access entries is not valid JSON") from exc
+    leftovers = [p for p in principals if ":role/" in p and p.rsplit("/", 1)[-1] == role_name]
+    if not leftovers:
+        print("No leftover access entry of the capability role")
+        return
+    for principal in leftovers:
+        done = run(
+            ["aws", "eks", "delete-access-entry", "--cluster-name", cluster, "--principal-arn", principal], check=False
+        )
+        if done.returncode != 0 and "ResourceNotFoundException" not in done.stderr:
+            raise DeployError(f"cannot remove the leftover access entry: {redact(done.stderr.strip())}")
+    print(f"Removed {len(leftovers)} leftover access entry of the capability role {role_name}")
+
+
 def deploy_stack(
     env: str, entry: dict[str, Any], run_id: str, attempt: str, allowed: frozenset[str], *, dry_run: bool = False
 ) -> bool:
@@ -382,6 +443,8 @@ def deploy_stack(
         raise DeployError(f"stack {stack} is in {status}: investigate it (read-only) before deploying again")
     change_set_type = "CREATE" if status in (None, "REVIEW_IN_PROGRESS") else "UPDATE"
     existed = change_set_type == "UPDATE"
+    if entry["unit"] == "argocd" and change_set_type == "CREATE" and not dry_run:
+        remove_leftover_access_entry(env)
     template = prepare_template(env, entry)
     parameters = stack_parameters(env, REPO_ROOT / entry["template"])
     tags = [{"Key": k, "Value": v} for k, v in load_parameters(env)["Tags"].items()]
@@ -433,6 +496,8 @@ def deploy_stack(
         if violations:
             for violation in violations:
                 print(f"::error::Change set guard: {stack}: {violation}")
+            if capability_replaced(page["Changes"]):
+                print(f"::error::{CAPABILITY_REPLACEMENT_PROCEDURE}")
             if dry_run:
                 discard_dry_run_change_set(stack, name, existed)
                 raise DeployError(f"change set guard refused {stack} (dry run; the change set was deleted)")
@@ -543,7 +608,8 @@ def command_deploy(args: argparse.Namespace) -> int:
                 if not pending_create or "change set guard refused" in str(exc):
                     raise
                 print(
-                    f"::warning::{entry['stack']}: not evaluated in the dry run, it depends on a stack to create: {exc}"
+                    f"::warning::{entry['stack']}: not evaluated in the dry run, it depends on a stack to create: "
+                    f"{redact(str(exc))}"
                 )
                 continue
             pending_create = pending_create or not existed
@@ -558,7 +624,7 @@ def command_deploy(args: argparse.Namespace) -> int:
         write_step_summary([f"### Dry run of {args.env}", "", "Every evaluated change set passed the guard."])
         return 0
     summary = summary_lines(args.env, outputs)
-    print("\n".join(summary))
+    print_redacted(summary)
     write_step_summary(summary)
     return 0
 
@@ -570,12 +636,14 @@ def allowed_replacements(cli_values: list[str] | None) -> frozenset[str]:
     return frozenset(values)
 
 
-ACCOUNT_ID = re.compile(r"(?<![0-9])[0-9]{12}(?![0-9])")
+def print_redacted(lines: list[str]) -> None:
+    """Print lines of state (stack outputs include role and secret ARNs) through the shared filter."""
+    print(redact("\n".join(lines)))
 
 
 def redact_account_ids(text: str) -> str:
-    """Replace every 12-digit run (AWS account ids, also inside ARNs and bucket names) with ***."""
-    return ACCOUNT_ID.sub("***", text)
+    """Redact account ids, ARNs and repository addresses with the shared filter (scripts/redaction.py)."""
+    return redact(text)
 
 
 def write_step_summary(lines: list[str]) -> None:
@@ -764,7 +832,8 @@ USABLE_STATUSES = ("CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLE
 # Tag keys the AWS Load Balancer Controller puts on the load balancers, target groups and security groups it creates
 # (the value is the cluster name).
 CONTROLLER_TAG_KEYS = ("elbv2.k8s.aws/cluster", "ingress.k8s.aws/cluster")
-HELM_RELEASES = ("calculator", "cluster-autoscaler", "aws-load-balancer-controller")
+# One CodeBuild start for each step of scripts/argocd_unregister.sh, in the order of the destroy (spec 002, I6.2)
+UNREGISTER_STEPS = ("root", "calculator", "autoscaler", "platform", "leftovers")
 CONTROLLER_WAIT_SECONDS = 20 * 60
 CONTROLLER_POLL_SECONDS = 20
 TAG_BATCH = 20  # describe-tags accepts at most 20 ARNs
@@ -857,19 +926,23 @@ def wait_controller_resources(vpc: str, cluster: str | None) -> None:
         time.sleep(CONTROLLER_POLL_SECONDS)
 
 
-def start_uninstall_build(env: str) -> None:
-    """Run the deployment build project with DEPLOY_COMMAND=uninstall (scripts/run_deploy_build.py waits for it)."""
+def start_unregister_build(env: str, step: str) -> None:
+    """Run the deployment build project with DEPLOY_COMMAND=unregister for one step (the script waits for it)."""
     script = REPO_ROOT / "scripts" / "run_deploy_build.py"
     completed = subprocess.run(  # noqa: S603
-        [sys.executable, str(script), "run", "--env", env, "--command", "uninstall"], check=False
+        [sys.executable, str(script), "run", "--env", env, "--command", "unregister", "--step", step], check=False
     )
     if completed.returncode != 0:
-        raise DeployError("the uninstall build failed: the release and the controllers may still be installed")
+        raise DeployError(
+            f"the unregister build of {step} failed: Argo CD, the controller or the release may still be installed"
+        )
 
 
-def uninstall_plan(present: Present) -> list[str]:
+def uninstall_plan(present: Present, env: str, config: dict[str, Any]) -> list[str]:
     """Markdown lines of what the destroy does before the stacks (read-only)."""
-    lines = ["#### Before the stacks: uninstall and waits"]
+    parameters = config["Parameters"]
+    capability = f"ekscp-{parameters['RegionCode']}-{parameters['Context']}-argocd-{env}"
+    lines = ["#### Before the stacks: unregister and waits"]
     if unit_usable(present, "cluster") and unit_usable(present, "deploy"):
         nat = (
             "the NAT gateway is recreated first with the scheduler function if it is down (the build downloads "
@@ -877,13 +950,36 @@ def uninstall_plan(present: Present) -> list[str]:
             if unit_usable(present, "scheduler")
             else "no scheduler stack: the network is used as it is"
         )
-        lines.append(f"- Build in uninstall mode will run; {nat}")
         lines.append(
-            f"- Helm releases removed if installed: {', '.join(HELM_RELEASES)} (the cluster endpoint is private, "
-            "so the runner cannot list them; the build skips the absent ones)"
+            f"- Builds in unregister mode will run, one for each step ({', '.join(UNREGISTER_STEPS)}), each one "
+            f"only after the previous one succeeded; {nat}"
+        )
+        lines.extend(
+            [
+                f"- root Application root-eks-{env} (deleted without cascade)",
+                "- Application calculator (with cascade; waits for the workloads, the load balancer and the target "
+                "groups)",
+                "- Cluster Autoscaler release cluster-autoscaler (the endpoint is private, so the runner cannot "
+                "list it; the build skips an absent one)",
+                "- Application platform (the AWS Load Balancer Controller)",
+                "- AppProjects, the cluster Secret and the cluster RBAC that the registration applied, and the "
+                "namespaces calculator and aws-load-balancer-controller",
+            ]
         )
     else:
         lines.append("- No usable cluster and deployment stack: no build, no NAT gateway is recreated")
+    if "argocd" in present:
+        lines.extend(
+            [
+                f"- Argo CD capability {capability} and the argocd stack: the capability role, EventBridge rule, "
+                "dead-letter queue and alarm of that stack",
+                "- access entry of the capability role (reported by the leftover check if the capability keeps it)",
+                "- Identity Center application created by the capability (reported by the leftover check if it stays)",
+            ]
+        )
+    else:
+        lines.append("- No argocd stack: no capability, role, rule, queue or alarm to remove")
+    lines.append("- The configuration repository and the baseline connection are never touched")
     vpc = vpc_id(present)
     if vpc:
         found = controller_resources(vpc, cluster_name(present))
@@ -894,19 +990,34 @@ def uninstall_plan(present: Present) -> list[str]:
     return lines
 
 
-def uninstall_helm_releases(env: str, present: Present) -> None:
-    """Uninstall the release and the controllers through the build project, then wait for the load balancer.
+def unregister_cluster(env: str, present: Present) -> None:
+    """Remove Argo CD's Applications, the autoscaler and the registration through the build project, then wait.
 
-    The build runs only when the cluster and the deployment stack are usable. The NAT gateway is recreated only
-    for the build (the scheduler stack removes it again when it is deleted); with no build nothing is recreated.
+    The builds run only when the cluster and the deployment stack are usable, one start per step, and the first
+    failure stops the destroy. The NAT gateway is recreated only for the builds (the scheduler stack removes it again
+    when it is deleted); with no build nothing is recreated.
     """
-    if unit_usable(present, "cluster") and unit_usable(present, "deploy"):
-        if unit_usable(present, "scheduler"):
-            nat_up(present["scheduler"][0]["stack"])
-        start_uninstall_build(env)
-    else:
-        print("No usable cluster and deployment stack: nothing to uninstall, the NAT gateway is not touched")
     vpc = vpc_id(present)
+    if unit_usable(present, "cluster") and unit_usable(present, "deploy"):
+        nat_raised = unit_usable(present, "scheduler")
+        if nat_raised:
+            nat_up(present["scheduler"][0]["stack"])
+        try:
+            for step in UNREGISTER_STEPS:
+                print(f"Unregister step: {step}")
+                start_unregister_build(env, step)
+                if step == "calculator" and vpc:
+                    # The load balancer must be gone while the controller still runs and can remove what is left
+                    wait_controller_resources(vpc, cluster_name(present))
+        except DeployError as exc:
+            if nat_raised:
+                raise DeployError(
+                    f"{exc} The NAT gateway recreated for the builds stays up (about 1 USD per day) until the destroy "
+                    "runs again or the scheduler stack is deleted."
+                ) from exc
+            raise
+    else:
+        print("No usable cluster and deployment stack: nothing to unregister, the NAT gateway is not touched")
     if vpc:
         wait_controller_resources(vpc, cluster_name(present))
 
@@ -998,17 +1109,19 @@ def command_destroy(args: argparse.Namespace) -> int:
     if not present:
         summary.append("Nothing is deployed: nothing to destroy.")
     else:
-        summary.extend(["", *uninstall_plan(by_unit)])
+        summary.extend(["", *uninstall_plan(by_unit, args.env, config)])
     print("\n".join(summary))
     write_step_summary(summary)
     if args.mode != "destroy":
         print("Nothing was deleted (mode plan).")
         return 0
     if present:
-        uninstall_helm_releases(args.env, by_unit)
+        unregister_cluster(args.env, by_unit)
     remove_registration(config["Parameters"]["Context"], args.env)  # after the load balancer is gone
     if present:
-        for entry, _ in present:
+        # The argocd stack first (the capability lives on the cluster), then the others in reverse deploy order
+        ordered = sorted(present, key=lambda item: item[0]["unit"] != "argocd")
+        for entry, _ in ordered:
             destroy_stack(entry, config["Parameters"]["Context"])
     remove_proxy_log_group(config, args.env)  # safeguard: only after every stack of this repository is gone
     return 0
@@ -1025,15 +1138,22 @@ def find_entry(env: str, unit: str) -> dict[str, Any]:
 
 
 def command_output(args: argparse.Namespace) -> int:
+    """Print one stack output as it is: NOT redacted on purpose.
+
+    The workflows capture the value with command substitution and use it (registry login, queue URL), so a redacted
+    value would break them; every caller runs `::add-mask::` on the captured value before using it.
+    """
     print(stack_outputs(find_entry(args.env, args.unit)["stack"])[args.key])
     return 0
 
 
 def command_params(args: argparse.Namespace) -> int:
     entry = find_entry(args.env, args.unit)
-    for item in stack_parameters(args.env, REPO_ROOT / entry["template"]):
-        hidden = item["ParameterKey"] in HIDDEN_PARAMETERS
-        print(f"{item['ParameterKey']}={'***' if hidden else item['ParameterValue']}")
+    lines = [
+        f"{item['ParameterKey']}={'***' if item['ParameterKey'] in HIDDEN_PARAMETERS else item['ParameterValue']}"
+        for item in stack_parameters(args.env, REPO_ROOT / entry["template"])
+    ]
+    print_redacted(lines)
     return 0
 
 
@@ -1087,7 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return int(args.handler(args))
     except DeployError as exc:
-        print(f"::error::{exc}")
+        print(f"::error::{redact(str(exc))}")
         return 1
 
 

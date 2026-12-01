@@ -38,7 +38,7 @@ def ci(
                 else "Never starts: the run was cancelled."
             )
         if cancel and i != "image":
-            d["skip"] = {"core": [5, 6, 7, 8], "iac": [4, 5, 6, 7, 8], "chart": [3, 4, 5]}[i]
+            d["skip"] = {"core": [5, 6, 7, 8], "iac": [4, 5, 6, 7, 8], "chart": [3, 4, 5, 6, 7]}[i]
             d["name"] = {"core": "Python core", "iac": "IaC, scripts", "chart": "Helm chart"}[i] + " (cancelled)"
         if i == fail:
             d.update(outcome="failed", failAt=at, note=note)
@@ -51,6 +51,30 @@ def ci(
     return out
 
 
+STAGE_OF = {
+    "guard": "d_guard",
+    "stacks": "d_stacks",
+    "image": "d_image",
+    "register": "d_register",
+    "ctrl": "g_ctrl",
+    "plat": "g_plat",
+    "rel": "g_rel",
+    "calc": "g_calc",
+    "finish": "f_finish",
+}
+SHORT = {
+    "guard": "guards",
+    "image": "image",
+    "register": "register",
+    "ctrl": "record controller",
+    "plat": "wait platform",
+    "rel": "record release",
+    "calc": "wait calculator",
+    "finish": "alarms",
+}
+GITOPS = ("ctrl", "plat", "rel", "calc")
+
+
 def dep(
     via: str,
     fail: str | None = None,
@@ -60,34 +84,39 @@ def dep(
     run: str | None = None,
     plan: bool = False,
     skipped: bool = False,
+    cancel: bool = False,
 ) -> list[dict[str, Any]]:
+    """The jobs of deploy.yml in order: deploy (four stages), gitops (the four jobs of deploy-gitops.yml), finish."""
     pre = run + "_" if run else ""
     out: list[dict[str, Any]] = []
     prev = list(after)
-    seq = ["guard", "stacks"] if plan else ["guard", "stacks", "image", "release"]
+    seq = ["guard", "stacks"] if plan else list(STAGE_OF)
     dead = skipped
     for n in seq:
-        d: dict[str, Any] = {"id": pre + "d" + n, "stage": "d_" + n, "lane": 0, "after": prev, "via": via}
+        d: dict[str, Any] = {"id": pre + "d" + n, "stage": STAGE_OF[n], "lane": 0, "after": prev}
+        d["via"] = via + (" > deploy-gitops.yml" if n in GITOPS else "")
         if run:
             d["run"] = run
-            d["name"] = {"plan": "Plan: ", "apply": "Apply: "}[run] + {
-                "guard": "guards",
-                "stacks": "change sets" if plan else "stacks, add-ons",
-                "image": "image",
-                "release": "release, alarms",
-            }[n]
+            d["name"] = {"plan": "Plan: ", "apply": "Apply: "}[run] + (
+                ("change sets" if plan else "stacks, add-ons") if n == "stacks" else SHORT[n]
+            )
         if n == "stacks":
-            d["skip"] = [2, 3] if plan else [0, 1]
+            d["skip"] = [4, 5] if plan else [2, 3]
         if n == "guard":
             d["note"] = "Every guard passes; AWS is reachable with a short-lived role."
         if n == "stacks" and plan:
             d["note"] = (
-                "Change sets of the 8 prod stacks pass the guard and are deleted. The image, release and alarms steps of the job are skipped (dry run)."
+                "Change sets of the 9 prod stacks up to argocd pass the guard and are deleted. The image and registration steps and the jobs gitops and finish are skipped (dry run)."
             )
         if dead:
             d["outcome"] = "skipped"
             d["note"] = "Skipped."
             d.pop("skip", None)
+        elif cancel and n == "ctrl":
+            d["outcome"] = "canceled"
+            d["note"] = "Canceled while pending: a newer run of the same configuration repository took its place."
+            d["skip"] = [0, 1, 2, 3]
+            dead = True
         elif fail == n:
             d.update(outcome="failed", failAt=at, note=note)
             dead = True
@@ -168,6 +197,13 @@ c(
     ci("ci.yml", "iac", 5, "pytest fails in scripts/tests."),
 )
 c(
+    "ci-sql",
+    "Migration SQL refused",
+    "A migration holds SQL that cannot run inside one transaction, such as CREATE INDEX CONCURRENTLY or COMMIT.",
+    "The CI run is red; the other jobs still finish.",
+    ci("ci.yml", "iac", 6, "check_migrations_sql.py names the file and line; the later tasks of this job do not run."),
+)
+c(
     "ci-core",
     "Backend tests fail",
     "A backend test fails or coverage drops under 85 percent.",
@@ -193,7 +229,14 @@ c(
     "Chart gate fails",
     "helm lint or a chart test fails, or the chart tests were skipped.",
     "Red; the other jobs still finish.",
-    ci("ci.yml", "chart", 4, "A chart test fails or is skipped."),
+    ci("ci.yml", "chart", 5, "A chart test fails or is skipped."),
+)
+c(
+    "ci-argocd",
+    "Argo CD definition gate fails",
+    "helm lint of the Argo CD root chart or a test in gitops/tests fails, or those tests were skipped.",
+    "Red; the other jobs still finish.",
+    ci("ci.yml", "chart", 6, "An Argo CD definition test fails or is skipped; the ruff and mypy task does not run."),
 )
 c(
     "ci-health",
@@ -262,14 +305,14 @@ def dev(
 dev(
     "dev-ok",
     "Deploy DEV, all green",
-    "Started by hand between 08:00 and 20:30 Panama. No approvers exist. Waits while another deploy or a destroy of dev runs (concurrency deploy-dev). No branch check: the chosen branch is what gets deployed.",
-    "dev deployed and registered in SSM. Next by hand: confirm the SNS e-mail, run Deploy DEV in shared-resources. NAT goes down at 22:00.",
+    "Started by hand between 08:00 and 20:30 Panama. No approvers exist. Waits while another deploy or a destroy of dev runs (concurrency deploy-dev). No branch check: the chosen branch is what gets deployed, and its commit must be pushed.",
+    "dev deployed by Argo CD and registered in SSM. Next by hand: confirm the SNS e-mail, run Deploy DEV in shared-resources. NAT goes down at 22:00.",
 )
 dev(
     "dev-ignore",
     "Outside the NAT hours, ignored",
     "Started outside 08:00-20:30 with ignore_nat_window = true.",
-    "Deploys. The scheduler unit turns the NAT up during the run; a 22:00 shutdown in the middle can break the cluster or release part.",
+    "Deploys. The scheduler unit turns the NAT up during the run; a 22:00 shutdown in the middle can break the cluster, the image pulls or the sync.",
     "true",
     gn="Outside the window, but the flag is true: the preflight passes.",
 )
@@ -286,14 +329,14 @@ dev(
     "Started outside 08:00-20:30 without the flag or keep-up (an unreadable parameter counts as false).",
     "Red, nothing changed. Wait, run Keep NAT, or use ignore_nat_window.",
     fail="guard",
-    at=6,
+    at=8,
     note="nat_window.py refuses before the owner check and before any change.",
 )
 dev(
     "dev-ci",
     "CI is red: no deployment",
     "A gate fails on the chosen branch.",
-    "Red; the deploy job is skipped; AWS is never reached.",
+    "Red; the deploy jobs are skipped; AWS is never reached.",
     st=ci("deploy-dev.yml > ci.yml", "core", 5, "pytest fails.") + dep("deploy-dev.yml > deploy.yml", skipped=True),
 )
 dev(
@@ -306,21 +349,39 @@ dev(
     note="The missing names are printed and the job stops before AWS.",
 )
 dev(
+    "dev-argo",
+    "Missing Argo CD input",
+    "An Identity Center value, the admin identity, the GitHub App id or its private key is missing in the dev environment, or has a wrong format.",
+    "Red before the AWS login; the first missing name is printed, never a value.",
+    fail="guard",
+    at=4,
+    note="argocd_inputs.py check stops before anything is created.",
+)
+dev(
     "dev-acct",
     "Wrong AWS account",
     "The role belongs to another account than the secret says.",
     "Red, nothing changed.",
     fail="guard",
-    at=5,
+    at=6,
     note="The caller account differs from AWS_ACCOUNT_ID.",
+)
+dev(
+    "dev-conn",
+    "Connection cannot be resolved",
+    "The baseline SSM parameter of the GitHub connection cannot be read and no fallback secret is set, or the ARN has a wrong format.",
+    "Red, nothing changed.",
+    fail="guard",
+    at=7,
+    note="argocd_inputs.py resolve fails without printing the value.",
 )
 dev(
     "dev-owner",
     "Owner cannot be read",
     "describe-stacks fails (permission, network) so the owner is unknown.",
     "Red (fails closed), nothing changed.",
-    fail="guard",
-    at=7,
+    fail="stacks",
+    at=0,
     note="The owner guard exits 4: unreadable means stop.",
 )
 dev(
@@ -329,25 +390,25 @@ dev(
     "A template change removes or replaces a resource that is not on the unit's allow list.",
     "Red. Earlier stacks stay deployed; this change set is left for review, not executed.",
     fail="stacks",
-    at=2,
-    note="The guard refuses the change set; later stacks, image and release do not run.",
+    at=4,
+    note="The guard refuses the change set; later stacks, image and registration do not run.",
 )
 dev(
     "dev-stack",
     "A stack fails",
-    "CloudFormation fails while executing a change set.",
+    "CloudFormation fails while executing a change set, for example the Argo CD capability ends FAILED.",
     "Red. CloudFormation rolls that stack back; earlier stacks stay. The next run deletes a ROLLBACK_COMPLETE stack and creates it again; *_FAILED needs a manual look.",
     fail="stacks",
-    at=2,
-    note="The failed events are printed; no later stack runs.",
+    at=4,
+    note="The failed events (and the redacted capability reason) are printed; no later stack runs.",
 )
 dev(
     "dev-addons",
-    "Add-ons build fails",
-    "A chart checksum differs, the NAT is down, or a controller does not become ready.",
-    "Red. Stacks stay; helm --atomic undoes the failing chart. Run Deploy DEV again.",
+    "Autoscaler build fails",
+    "The chart checksum differs, the NAT is down, or the Cluster Autoscaler does not become ready.",
+    "Red. Stacks stay; helm --atomic undoes the autoscaler change. Run Deploy DEV again.",
     fail="stacks",
-    at=3,
+    at=5,
     note="The CodeBuild build fails; its last 60 log lines are in the summary.",
 )
 dev(
@@ -357,50 +418,93 @@ dev(
     "Red. The running release is untouched.",
     fail="image",
     at=2,
-    note="No digest is exported, so no release starts.",
+    note="No digest is exported, so nothing is registered or recorded.",
+)
+dev(
+    "dev-commit",
+    "Commit not pushed",
+    "The branch was deployed from a commit that is not in this repository on GitHub.",
+    "Red. The image is already in ECR; nothing is registered. Push the commit and run again.",
+    fail="register",
+    at=0,
+    note="Argo CD could never read the root chart from that commit.",
+)
+dev(
+    "dev-reg",
+    "Registration refused",
+    "An old Helm release calculator or aws-load-balancer-controller still exists, or a stack value or SSM parameter is missing or malformed.",
+    "Red before any cluster change. An old release needs Destroy DEV first.",
+    fail="register",
+    at=1,
+    note="argocd_register.sh names the missing value, never its content.",
+)
+dev(
+    "dev-rec",
+    "Recording refused",
+    "The GitHub App token cannot be minted, or the push to the configuration repository is rejected after one rebase.",
+    "Red. Nothing is recorded and Argo CD keeps the previous configuration; the alarms are not touched.",
+    fail="ctrl",
+    at=3,
+    note="release_record.py restores the clone; the error is redacted.",
+)
+dev(
+    "dev-plat",
+    "Platform not Healthy",
+    "The load balancer controller is not Synced and Healthy within 600 s, or Argo CD reports another configuration commit.",
+    "Red. The release is not recorded, so the calculator keeps its previous version.",
+    fail="plat",
+    at=3,
+    note="argocd_status.sh prints the redacted sync state, health and events.",
 )
 dev(
     "dev-mig",
     "Database migration fails",
-    "The migrate Job fails or takes over 16 minutes (for example it cannot reach the database or AWS).",
-    "Red. The previous release keeps serving; the new image stays in ECR. The migration is not reverted by this workflow.",
-    fail="release",
-    at=0,
-    note="The policy and the Job are applied, the Job fails: its logs are printed and the release is not touched.",
+    "The PreSync migrate Job fails (for example it cannot reach the database or AWS).",
+    "Red. The sync stops at the hook, so the previous pods keep serving; the new image stays in ECR and the release stays recorded. The migration is not reverted.",
+    fail="calc",
+    at=3,
+    note="The sync operation fails; the log of the failed migration Job is printed.",
 )
 dev(
-    "dev-helm",
-    "Rollout fails and rolls back",
-    "New pods do not become ready within 10 minutes.",
-    "Red. helm --atomic restores the previous release. The migration already applied stays. The alarms are not updated.",
-    fail="release",
-    at=1,
-    note="helm upgrade fails and rolls back; history, pods and events are printed.",
+    "dev-health",
+    "Calculator not Healthy",
+    "New pods do not become Healthy within 900 s.",
+    "Red. There is no automatic rollback: Argo CD keeps the recorded release and sends a degraded-health notice to the alerts topic. Record a fixed digest. The alarms are not updated.",
+    fail="calc",
+    at=3,
+    note="argocd_status.sh gives up and prints the health of every workload.",
 )
 dev(
     "dev-alb",
     "No load balancer address",
-    "The release is healthy but the Ingress has no address after 5 minutes.",
-    "Red. The release stays installed (no rollback here); nothing is registered in SSM.",
-    fail="release",
-    at=2,
-    note="The release is up, but the registration is not published.",
+    "The calculator is Healthy but the Ingress has no address after 5 minutes.",
+    "Red. The release stays deployed; nothing is registered in SSM.",
+    fail="calc",
+    at=4,
+    note="The application is up, but the registration is not published.",
+)
+dev(
+    "dev-queue",
+    "Third run for the same config repo",
+    "Two other deployments that record into the same configuration repository (dev or prod) are running and pending.",
+    "Canceled, not red. Nothing recorded and the alarms are not touched, but the image was pushed: start the deployment again.",
+    cancel=True,
 )
 dev(
     "dev-disc",
     "Alarm targets not found",
     "The node group, load balancer or a target group is missing or duplicated by tag.",
     "Red. The application is live and registered; the alarms stack is not updated.",
-    fail="release",
+    fail="finish",
     at=3,
-    note="discover_targets.py stops; no rollback of the release.",
+    note="discover_targets.py stops; the release is not touched.",
 )
 dev(
     "dev-alarm",
     "Alarms stack fails",
     "The alarms change set is refused by the guard or fails to execute.",
     "Red. The application is live; a failed execution is rolled back by CloudFormation.",
-    fail="release",
+    fail="finish",
     at=4,
     note="Only the alarms stack is affected.",
 )
@@ -433,7 +537,7 @@ pr(
     "prod-ok",
     "Push to main, all green",
     'A merge of develop into main. No approvers: the dry run and the guard are the safety. One run at a time (concurrency deploy-prod). CI also runs separately for the same push. Needs the autoscaler skew solved (see "As configured today"); prod was never deployed.',
-    "prod deployed and registered. Stacks get termination protection.",
+    "prod deployed by Argo CD and registered. Stacks get termination protection.",
 )
 pr(
     "prod-man",
@@ -464,30 +568,30 @@ pr(
 pr(
     "prod-conf",
     "Missing prod configuration",
-    "For example WAF_ACL_ARN is not set in the prod environment.",
+    "For example WafAclParameterName is empty in parameters/prod.json, or an Argo CD input is missing in the prod environment.",
     "Red before the AWS login; apply is skipped.",
-    pf=("guard", 2, "The missing names are printed; nothing reaches AWS."),
+    pf=("guard", 4, "argocd_inputs.py names the first missing input; nothing reaches AWS."),
 )
 pr(
     "prod-acct",
     "Wrong AWS account",
     "The role points to another account.",
     "Red, nothing changed; apply is skipped.",
-    pf=("guard", 5, "The caller account differs from AWS_ACCOUNT_ID."),
+    pf=("guard", 6, "The caller account differs from AWS_ACCOUNT_ID."),
 )
 pr(
     "prod-owner",
     "Owner cannot be read",
     "describe-stacks fails, so the owner is unknown.",
     "Red (fails closed); apply is skipped.",
-    pf=("guard", 7, "The owner guard exits 4."),
+    pf=("stacks", 0, "The owner guard exits 4."),
 )
 pr(
     "prod-k8s",
     "Kubernetes version is not newest",
     "AWS offers a newer version in standard support than parameters/prod.json.",
     "Red: update KubernetesVersion first. Nothing changed; apply is skipped.",
-    pf=("stacks", 0, "eks_latest_version.py fails the plan."),
+    pf=("stacks", 2, "eks_latest_version.py fails the plan."),
 )
 pr(
     "prod-cs",
@@ -496,7 +600,7 @@ pr(
     "Red. Nothing executed; apply is skipped.",
     pf=(
         "stacks",
-        1,
+        3,
         "The dry run fails. On a first deployment, stacks that depend on one still to be created are only warned about.",
     ),
 )
@@ -504,29 +608,29 @@ pr(
     "prod-skew",
     "As configured today: autoscaler skew",
     "Kubernetes 1.37, autoscaler v1.36.1 and AllowAutoscalerMinorSkew = false in parameters/prod.json. The plan does not check this.",
-    "Red. The 8 prod stacks are already created; no add-ons, no application. Fix the parameter or the chart, then run again.",
-    af=("stacks", 3, "helm_addons.sh stops before installing anything in prod."),
+    "Red. The 9 prod stacks up to argocd are already created; no autoscaler, no registration, no application. Fix the parameter or the chart, then run again.",
+    af=("stacks", 5, "helm_addons.sh stops before installing anything in prod."),
 )
 pr(
     "prod-stack",
     "A stack fails in the real run",
     "CloudFormation fails although the plan passed (the apply creates new change sets).",
     "Red. That stack rolls back; earlier ones stay.",
-    af=("stacks", 2, "The failed events are printed; nothing later runs."),
+    af=("stacks", 4, "The failed events are printed; nothing later runs."),
 )
 pr(
     "prod-mig",
     "Migration fails in prod",
-    "The migrate Job fails.",
-    "Red. The previous release keeps serving; the stack changes stay.",
-    af=("release", 0, "The release is not touched."),
+    "The PreSync migrate Job fails.",
+    "Red. The previous pods keep serving; the stack changes and the recorded release stay.",
+    af=("calc", 3, "The sync stops at the hook; the Job log is printed."),
 )
 pr(
-    "prod-helm",
-    "Rollout fails and rolls back",
-    "New pods are not ready within 10 minutes.",
-    "Red. The previous release is restored; the migration and the stack changes stay.",
-    af=("release", 1, "helm --atomic rolls back."),
+    "prod-health",
+    "Calculator not Healthy in prod",
+    "New pods are not Healthy within 900 s.",
+    "Red. No automatic rollback: record a fixed or the previous digest. The migration and the stack changes stay.",
+    af=("calc", 3, "argocd_status.sh gives up and prints the redacted state."),
 )
 
 
@@ -580,9 +684,9 @@ N = "<repository name>"
 ds(
     "x-plan",
     "Plan only (default)",
-    "See what a destroy would remove. Queues while a deploy of dev runs.",
+    "See what a destroy would remove, including the unregister steps. Queues while a deploy of dev runs.",
     "Green; a full list in the summary; nothing deleted.",
-    rs=(1, 2, 3),
+    rs=(1, 2, 3, 4),
     rnote="Only the read-only plan runs.",
 )
 ds(
@@ -591,14 +695,14 @@ ds(
     "No stack of this repository exists.",
     "Green; the summary says nothing is deployed.",
     gs=(),
-    rs=(0, 1, 2, 3),
+    rs=(0, 1, 2, 3, 4),
     rnote="Owner is none: every task is skipped.",
 )
 ds(
     "x-ok",
     "Destroy, all green",
-    "Mode destroy with the repository name typed. The NAT gateway is recreated just for the uninstall; keep-up is ignored at the end.",
-    "dev is gone. Next by hand: Deploy DEV in shared-resources and API_WEIGHT_EKS = 0. The SAM artifact bucket stays.",
+    "Mode destroy with the repository name typed. The NAT gateway is recreated just for the unregister builds; keep-up is ignored at the end.",
+    "dev is gone. Next by hand: Deploy DEV in shared-resources and API_WEIGHT_EKS = 0. The SAM artifact bucket, the configuration repository and the baseline connection stay.",
     "destroy",
     N,
 )
@@ -610,7 +714,7 @@ ds(
     "destroy",
     N,
     gs=(),
-    rs=(0, 1, 2),
+    rs=(0, 1, 2, 3),
     rnote="Owner is none: only the leftover check runs.",
 )
 ds(
@@ -638,6 +742,15 @@ ds(
     g=(2, "The missing names are printed."),
 )
 ds(
+    "x-argo",
+    "Leftover check inputs missing",
+    "Mode destroy while ARGOCD_IDC_REGION is not set or BaselineConnectionParameterName is empty in parameters/dev.json.",
+    "Red before AWS, nothing touched: without them the leftover check could not prove anything after the destroy.",
+    "destroy",
+    N,
+    g=(2, "The missing names are printed before anything is deleted."),
+)
+ds(
     "x-acct",
     "Wrong AWS account",
     "The role points to another account.",
@@ -655,18 +768,18 @@ ds(
 )
 ds(
     "x-unin",
-    "Uninstall build fails",
-    "The cluster does not answer or a Helm release cannot be removed.",
+    "Unregister build fails",
+    "The cluster does not answer, the capability is CREATING or UPDATING, an Ingress still exists at the platform step, or a step times out.",
     "Red. No stack deleted; the NAT may have been recreated. Run again after fixing.",
     "destroy",
     N,
-    r=(1, "helm_uninstall.sh fails before any stack is deleted."),
+    r=(1, "The first failed step stops the destroy; later steps do not run."),
 )
 ds(
     "x-lb",
     "Load balancer does not go away",
-    "The controller leaves a load balancer, target group or security group after 20 minutes.",
-    "Red. No stack deleted; remove them by hand and run again.",
+    "After the calculator step the controller leaves a load balancer, target group or security group for 20 minutes.",
+    "Red. No stack deleted; the controller still runs. Remove them by hand and run again.",
     "destroy",
     N,
     r=(1, "The wait times out: the network stack could not be deleted."),
@@ -678,16 +791,25 @@ ds(
     "Red. The stacks not yet reached stay; run again after fixing. The leftover check does not run.",
     "destroy",
     N,
-    r=(1, "The failed events are printed and the loop stops."),
+    r=(2, "The failed events are printed and the loop stops."),
 )
 ds(
     "x-left",
     "Leftovers found",
-    "Everything was deleted, but tagged or named resources remain after 4 passes.",
-    "Red; the list is in the summary. Keys and secrets pending deletion do not count.",
+    "Everything was deleted, but tagged or named resources remain after 4 passes, or a read fails.",
+    "Red; the list is in the summary. Keys and secrets pending deletion and the baseline connection do not count.",
     "destroy",
     N,
-    r=(3, "post_destroy_check.py exits 1 (or 2 when a read fails)."),
+    r=(4, "post_destroy_check.py exits 1 (something left) or 2 (a read failed)."),
+)
+ds(
+    "x-inc",
+    "Leftover check INCOMPLETE",
+    "A check was skipped for a missing permission or an empty input, for example the Identity Center Region.",
+    "Red: a skipped check is not proof that nothing is left. Fix the permission or input and run the check again.",
+    "destroy",
+    N,
+    r=(4, "post_destroy_check.py exits 3 (INCOMPLETE)."),
 )
 
 
@@ -760,8 +882,8 @@ kn(
 )
 DATA: dict[str, Any] = {
     "title": "EKS version: GitHub Actions pipelines",
-    "subtitle": "Six workflows: CI, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV and Keep NAT",
-    "asOf": "2026-11-28",
+    "subtitle": "Seven workflows: CI, Deploy DEV, Deploy PROD, the reusable deployment, its GitOps part, Destroy DEV and Keep NAT",
+    "asOf": "2026-11-30",
     "source": ".github/workflows/*.yml and scripts/ (working tree, develop)",
     "files": files,
     "stages": stages,

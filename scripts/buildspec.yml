@@ -8,8 +8,16 @@ version: 0.2
 # What the workflow passes with StartBuild (never stored in the project):
 #   sourceLocationOverride        bucket/key of the source archive in the SAM artifact bucket
 #   SOURCE_SHA256                 SHA-256 (64 hex characters) of that archive
-#   DEPLOY_COMMAND                one of: addons, deploy, uninstall
+#   DEPLOY_COMMAND                one of: addons, register, status, unregister (scripts/run_deploy_build.py checks the
+#                                 same list and the format of every other value before it starts a build)
+#   ARGOCD_APP, ARGOCD_REVISION, ARGOCD_TIMEOUT   status only: the Application, the configuration commit, the seconds
+#   UNREGISTER_STEP               unregister only: root, calculator, autoscaler, platform or leftovers
+#   SOURCE_COMMIT and the names of the register command are read by scripts/argocd_register.sh
 # The project itself carries only non-secret values (cluster name, VPC id, tag values, ...).
+#
+# The calculator and the AWS Load Balancer Controller are deployed by Argo CD (commands deploy and uninstall no longer
+# exist and are refused). The project keeps the cluster administrator access of its role (the build service role
+# and its cluster access entry) until spec 003 moves the Cluster Autoscaler out of this path (design D3, item IB-07).
 #
 # Order: validate the inputs, download the archive again, compare its SHA-256, extract the verified copy into
 # VERIFIED_DIR and run only files from there (the copy CodeBuild extracted by itself is never used, so the
@@ -30,11 +38,15 @@ phases:
     commands:
       - |
         set -euo pipefail
-        : "${DEPLOY_COMMAND:?DEPLOY_COMMAND is required (addons, deploy or uninstall)}"
+        : "${DEPLOY_COMMAND:?DEPLOY_COMMAND is required (addons, register, status or unregister)}"
         : "${SOURCE_SHA256:?SOURCE_SHA256 is required (checksum of the source archive)}"
         case "$DEPLOY_COMMAND" in
-          addons | deploy | uninstall) ;;
-          *) echo "DEPLOY_COMMAND must be addons, deploy or uninstall" >&2; exit 1 ;;
+          addons | register | status | unregister) ;;
+          deploy | uninstall)
+            echo "The command ${DEPLOY_COMMAND} no longer exists: Argo CD deploys and removes the calculator and the controller" >&2
+            exit 1
+            ;;
+          *) echo "DEPLOY_COMMAND ${DEPLOY_COMMAND} is not allowed: use addons, register, status or unregister" >&2; exit 1 ;;
         esac
         if ! [[ "$SOURCE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
           echo "SOURCE_SHA256 must be 64 lowercase hexadecimal characters" >&2
@@ -69,11 +81,24 @@ phases:
     commands:
       - |
         set -euo pipefail
+        arguments=()
         case "$DEPLOY_COMMAND" in
           addons) script="scripts/helm_addons.sh" ;;
-          deploy) script="scripts/helm_deploy.sh" ;;
-          uninstall) script="scripts/helm_uninstall.sh" ;;
-          *) echo "DEPLOY_COMMAND must be addons, deploy or uninstall" >&2; exit 1 ;;
+          register) script="scripts/argocd_register.sh" ;;
+          status)
+            script="scripts/argocd_status.sh"
+            arguments=(--app "${ARGOCD_APP:?ARGOCD_APP is required}" --revision "${ARGOCD_REVISION:?ARGOCD_REVISION is required}" \
+              --timeout "${ARGOCD_TIMEOUT:?ARGOCD_TIMEOUT is required}")
+            ;;
+          unregister)
+            script="scripts/argocd_unregister.sh"
+            arguments=(--step "${UNREGISTER_STEP:?UNREGISTER_STEP is required}")
+            ;;
+          deploy | uninstall)
+            echo "The command ${DEPLOY_COMMAND} no longer exists: Argo CD deploys and removes the calculator and the controller" >&2
+            exit 1
+            ;;
+          *) echo "DEPLOY_COMMAND ${DEPLOY_COMMAND} is not allowed: use addons, register, status or unregister" >&2; exit 1 ;;
         esac
         if [ ! -f "${VERIFIED_DIR}/${script}" ]; then
           echo "${script} is not part of the verified source archive" >&2
@@ -83,4 +108,4 @@ phases:
         aws eks update-kubeconfig --name "${CLUSTER_NAME:?CLUSTER_NAME is not set}" \
           --region "${AWS_REGION:-${AWS_DEFAULT_REGION:?AWS_REGION is not set}}" --kubeconfig "$KUBECONFIG"
         cd "$VERIFIED_DIR"
-        bash "$script"
+        bash "$script" "${arguments[@]}"

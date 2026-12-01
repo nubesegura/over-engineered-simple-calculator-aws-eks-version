@@ -7,35 +7,45 @@
 2. Kinds the tagging API does not return or that carry no tags: EventBridge Scheduler schedules, IAM roles,
    secrets (also those scheduled for deletion), log groups and the SSM parameters of the API backend
    registry, all by the naming convention of this project (<context> and eks in the name, -<env> suffix).
-3. Known and expected residues are labelled, not hidden: KMS keys pending deletion, secrets scheduled for
-   deletion.
+3. Argo CD and its capability (spec 002): the capability, its role (the policy is inline and goes with the role), the
+   EventBridge rule, the dead-letter queue, the alarm, an access entry of the capability role kept by a cluster that
+   still exists and the Identity Center application that the capability created, all by the naming convention of
+   this project. The Identity Center match is PROVISIONAL: the name that the capability gives its application is not
+   verified yet (task D2 reads it once and pins it with a test), so the report says so on every run.
+4. Known and expected residues are labelled, not hidden: KMS keys pending deletion, secrets scheduled for
+   deletion and the baseline connection to the configuration repository (read-only, never deleted).
 
 Usage: python post_destroy_check.py --repo-name <repository> --env dev [--profile P] [--region us-east-2]
-       [--context oecalc]
-Exit code 0 when nothing unexpected is left, 1 otherwise, 2 when a read fails. Only list and describe calls
-are made.
+       [--context oecalc] [--idc-region R] [--connection-parameter SSM_NAME]
+Exit code 0 only when nothing unexpected is left AND every check ran; 1 when something is left; 2 when a read fails;
+3 (INCOMPLETE) when a check was skipped for a missing permission or an input is empty (--idc-region,
+--connection-parameter), because a skipped check is not proof that nothing is left. Only list, describe and get calls
+are made, and every printed line passes scripts/redaction.py. The hook objects of the cluster are not checked here:
+the cluster is deleted with its stacks, and the unregister step "leftovers" prints them in the build log.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from typing import Any
 
+from redaction import redact
+
 Row = tuple[str, str]
 RESIDUE_KMS_STATE = "PendingDeletion"
+CAPABILITY_MARK = "-eks-argocd-"
 
 
 def aws(args: list[str], profile: str | None, region: str) -> dict[str, Any]:
     cmd = ["aws", *args, "--region", region, "--output", "json"] + (["--profile", profile] if profile else [])
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)  # noqa: S603
     if result.returncode != 0:
-        redacted = re.sub(r"[0-9]{12}", "************", result.stderr.strip())[:200]
+        redacted = redact(result.stderr.strip())[:200]
         raise RuntimeError(f"aws {' '.join(args[:2])} failed: {redacted}")
     data: dict[str, Any] = json.loads(result.stdout) if result.stdout.strip() else {}
     return data
@@ -183,12 +193,13 @@ def is_project_name(name: str, context: str, suffix: str) -> bool:
     return context in name and "eks" in name and (name.endswith(suffix) or f"{suffix}/" in name)
 
 
-def collect(a: argparse.Namespace) -> tuple[list[Row], list[Row], list[Row], list[str]]:
+def collect(a: argparse.Namespace) -> tuple[list[Row], list[Row], list[Row], list[str], list[str]]:
     suffix = f"-{a.env}"
     left: list[Row] = []  # unexpected
     expected: list[Row] = []  # known residues
     stale: list[Row] = []  # listed by the tagging index but already gone or only tombstones
-    skipped: list[str] = []  # checks that could not run (missing permission)
+    skipped: list[str] = []  # checks that could not run (missing permission or empty input)
+    notes: list[str] = []  # informational lines that qualify a result
 
     tagged = aws(
         [
@@ -232,7 +243,7 @@ def collect(a: argparse.Namespace) -> tuple[list[Row], list[Row], list[Row], lis
             listed = aws(["iam", "list-role-tags", "--role-name", r["RoleName"]], a.profile, a.region)
             tags = {t["Key"]: t["Value"] for t in listed.get("Tags", [])}
             if tags.get("repo-name", a.repo_name) == a.repo_name:
-                left.append(("iam role", r["RoleName"]))
+                left.append(("capability role" if CAPABILITY_MARK in r["RoleName"] else "iam role", r["RoleName"]))
 
     def secrets() -> None:
         listed = aws(["secretsmanager", "list-secrets", "--include-planned-deletion"], a.profile, a.region)
@@ -258,37 +269,126 @@ def collect(a: argparse.Namespace) -> tuple[list[Row], list[Row], list[Row], lis
         listed = aws(["ssm", "get-parameters-by-path", "--path", path, "--recursive"], a.profile, a.region)
         left.extend(("ssm parameter", p["Name"]) for p in listed.get("Parameters", []))
 
+    def is_capability_name(name: str) -> bool:
+        return is_project_name(name, a.context, suffix) and "argocd" in name.lower()
+
+    def eventbridge_rules() -> None:
+        for rule in aws(["events", "list-rules"], a.profile, a.region).get("Rules", []):
+            if is_capability_name(rule["Name"]):
+                left.append(("eventbridge rule", rule["Name"]))
+
+    def dead_letter_queues() -> None:
+        for url in aws(["sqs", "list-queues"], a.profile, a.region).get("QueueUrls", []):
+            queue = url.rsplit("/", 1)[-1]
+            if is_capability_name(queue):
+                left.append(("dead-letter queue", queue))
+
+    def alarms() -> None:
+        for alarm in aws(["cloudwatch", "describe-alarms"], a.profile, a.region).get("MetricAlarms", []):
+            if is_capability_name(alarm["AlarmName"]):
+                left.append(("alarm", alarm["AlarmName"]))
+
+    def clusters() -> None:
+        for cluster in aws(["eks", "list-clusters"], a.profile, a.region).get("clusters", []):
+            if not is_project_name(cluster, a.context, suffix):
+                continue
+            listed = aws(["eks", "list-capabilities", "--cluster-name", cluster], a.profile, a.region)
+            left.extend(
+                ("argo cd capability", c["capabilityName"])
+                for c in listed.get("capabilities", [])
+                if is_capability_name(c["capabilityName"])
+            )
+            entries = aws(["eks", "list-access-entries", "--cluster-name", cluster], a.profile, a.region)
+            for principal in entries.get("accessEntries", []):
+                role = principal.partition(":role/")[2]
+                if role and CAPABILITY_MARK in role and is_project_name(role, a.context, suffix):
+                    left.append(("access entry", f"role/{role} (cluster {cluster})"))
+
+    def identity_center() -> None:
+        if not a.idc_region:
+            skipped.append("identity center (no --idc-region: the Region of the instance is unknown)")
+            return
+        scanned = 0
+        for instance in aws(["sso-admin", "list-instances"], a.profile, a.idc_region).get("Instances", []):
+            listed = aws(
+                ["sso-admin", "list-applications", "--instance-arn", instance["InstanceArn"]], a.profile, a.idc_region
+            ).get("Applications", [])
+            scanned += len(listed)
+            left.extend(
+                ("identity center application", app["Name"]) for app in listed if is_capability_name(app["Name"])
+            )
+        # The name that the capability gives its application is not verified (D2 pins it with a test): a clean
+        # answer here is not proof until then
+        notes.append(
+            f"identity center applications scanned: {scanned}, matched by an unverified name pattern only "
+            "(provisional until the real name is pinned)"
+        )
+
+    def baseline_connection() -> None:
+        if not a.connection_parameter:
+            skipped.append("baseline connection (no --connection-parameter: its presence is not verified)")
+            return
+        try:
+            arn = aws(["ssm", "get-parameter", "--name", a.connection_parameter], a.profile, a.region)["Parameter"][
+                "Value"
+            ]
+            aws(["codeconnections", "get-connection", "--connection-arn", arn], a.profile, a.region)
+        except RuntimeError as exc:
+            if _not_found(exc) or "ParameterNotFound" in str(exc):
+                return
+            raise
+        expected.append(("baseline connection", "present, kept on purpose and never deleted"))
+
     for name, fn in (
         ("scheduler", schedules),
         ("iam roles", iam_roles),
+        ("eventbridge rules", eventbridge_rules),
+        ("sqs queues", dead_letter_queues),
+        ("cloudwatch alarms", alarms),
+        ("eks capabilities and access entries", clusters),
+        ("identity center", identity_center),
+        ("baseline connection", baseline_connection),
         ("secrets", secrets),
         ("log groups", log_groups),
         ("ssm backend registry", backend_registry),
     ):
         optional(name, fn)
-    return left, expected, stale, skipped
+    return left, expected, stale, skipped, notes
+
+
+def show(line: str) -> None:
+    """Print one line of the report through the redaction filter (names only, never an account id)."""
+    print(redact(line))
 
 
 def print_report(
-    a: argparse.Namespace, left: list[Row], expected: list[Row], stale: list[Row], skipped: list[str]
+    a: argparse.Namespace,
+    left: list[Row],
+    expected: list[Row],
+    stale: list[Row],
+    skipped: list[str],
+    notes: list[str],
 ) -> None:
-    print(f"Post-destroy check: repo-name={a.repo_name} env={a.env} (read-only)")
+    show(f"Post-destroy check: repo-name={a.repo_name} env={a.env} (read-only)")
     for title, rows in (
         ("LEFT OVER", left),
         ("Expected residues (not an error)", expected),
         ("Tombstones already gone (not an error; the tag index keeps them for a while)", stale),
     ):
-        print(f"\n{title}: {len(rows)}")
+        show(f"\n{title}: {len(rows)}")
         counts: dict[str, int] = {}
         for category, _ in rows:
             counts[category] = counts.get(category, 0) + 1
         for category, n in sorted(counts.items()):
-            print(f"  {category}: {n}")
+            show(f"  {category}: {n}")
         if rows is not stale:
             for category, item in rows[:60]:
-                print(f"    - {category}: {item}")
+                show(f"    - {category}: {item}")
+    for note in notes:
+        show(f"\nNote: {note}")
     if skipped:
-        print(f"\nSKIPPED (no permission, not verified): {', '.join(skipped)}")
+        show(f"\nSKIPPED (not verified): {', '.join(skipped)}")
+        show("INCOMPLETE: a skipped check is not proof that nothing is left, so this run is not a clean result")
     print("\nNot covered: the CloudFormation artifact bucket and stack managed by SAM (kept on purpose).")
 
 
@@ -299,12 +399,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile")
     ap.add_argument("--region", default="us-east-2")
     ap.add_argument("--context", default="oecalc", help="project context segment of the naming convention")
+    ap.add_argument("--idc-region", help="Region of the IAM Identity Center instance (empty: the check is skipped)")
+    ap.add_argument(
+        "--connection-parameter", help="SSM parameter name of the baseline connection ARN (read-only check)"
+    )
     ap.add_argument("--retries", type=int, default=1, help="passes while something is left (deletes can lag)")
     ap.add_argument("--wait", type=int, default=60, help="seconds between passes")
     a = ap.parse_args(argv)
     try:
         for attempt in range(1, max(a.retries, 1) + 1):
-            left, expected, stale, skipped = collect(a)
+            left, expected, stale, skipped, notes = collect(a)
             if not left or attempt == a.retries:
                 break
             print(f"pass {attempt}: {len(left)} left, waiting {a.wait}s", flush=True)
@@ -312,8 +416,10 @@ def main(argv: list[str] | None = None) -> int:
     except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError, KeyError) as exc:
         print(f"cannot complete the check: {exc}")
         return 2
-    print_report(a, left, expected, stale, skipped)
-    return 1 if left else 0
+    print_report(a, left, expected, stale, skipped, notes)
+    if left:
+        return 1
+    return 3 if skipped else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,6 @@
+# Fixture of the configuration repository (placeholders for the tests): what the pipeline records for prod.
+# The pipeline writes every value quoted: an unquoted commit made of digits would be read as a number.
+release:
+  imageDigest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  chartRevision: "2222222222222222222222222222222222222222"
+  controllerVersion: "3.6.0"

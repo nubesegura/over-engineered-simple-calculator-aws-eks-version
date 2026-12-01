@@ -26,6 +26,8 @@ NDRY = "not a dry run"
 DM = "ubuntu-latest, 120 min, environment: dev|prod, inputs: ignore_nat_window, dry_run"
 XM = "ubuntu-latest, 120 min, environment: dev, concurrency deploy-dev (shared with Deploy DEV)"
 CFN = "dev is owned by CloudFormation"
+GR = "ubuntu-latest, 10 min, environment: dev|prod, no permissions; concurrency gitops-<org>-<config repo>"
+GS = "ubuntu-latest, 40 min, environment: dev|prod, OIDC; concurrency gitops-<org>-<config repo>"
 stages = {
     "ci_iac": stage(
         "ci.yml",
@@ -65,14 +67,17 @@ stages = {
                 "Deployment scripts and template tests",
             ),
             task(
-                "Test NAT scheduler",
-                "Runs pytest in src/scheduler; coverage under 85 percent fails.",
-                "NAT scheduler tests (coverage at least 85 percent)",
+                "Check migration SQL",
+                "check_migrations_sql.py fails on SQL that cannot run in one transaction (CONCURRENTLY, VACUUM, BEGIN, COMMIT...), naming file and line.",
+                "Migrations contain only transactional SQL",
             ),
             task(
-                "Test rotation function",
-                "Installs its requirements and runs pytest in src/rotation; coverage under 85 percent fails.",
-                "Rotation function tests (coverage at least 85 percent)",
+                "Test scheduler and rotation",
+                "Runs pytest in src/scheduler, then installs the rotation requirements and runs pytest in src/rotation; coverage under 85 percent fails either.",
+                [
+                    "NAT scheduler tests (coverage at least 85 percent)",
+                    "Rotation function tests (coverage at least 85 percent)",
+                ],
             ),
             task(
                 "Run ruff and mypy",
@@ -122,7 +127,7 @@ stages = {
         "chart",
         "Helm chart",
         "ubuntu-latest, 15 min; " + CI,
-        "Lints and render-tests the application chart with placeholder values.",
+        "Lints and render-tests the application chart and the Argo CD definitions (spec 002) with placeholder values.",
         [
             task("Check out, set up Python", "Gets the code and Python 3.14.", ["Checkout Repository", "Setup Python"]),
             task("Install test tools", "Installs scripts/requirements-dev.txt.", "Install tooling (pinned)"),
@@ -137,11 +142,25 @@ stages = {
                 "Helm lint (dev and prod)",
             ),
             task(
+                "Lint Argo CD root chart",
+                "helm lint of gitops/root with values-dev and values-prod and fictitious deploy-time values; prod also gets a placeholder web ACL.",
+                "Helm lint of the Argo CD root chart (dev and prod)",
+            ),
+            task(
                 "Run chart tests",
                 "Runs pytest in chart/tests; a skipped test also fails the job.",
                 "Chart tests (helm on PATH, none skipped)",
             ),
-            task("Run ruff and mypy", "Lint, format and types on the chart tests.", "Ruff and mypy on the chart tests"),
+            task(
+                "Run Argo CD definition tests",
+                "Runs pytest in gitops/tests (root chart, projects, RBAC, notifications, register order); a skipped test also fails the job.",
+                "Argo CD definition tests (helm on PATH, none skipped)",
+            ),
+            task(
+                "Run ruff and mypy",
+                "Lint, format and types on the chart tests, then on the Argo CD definition tests.",
+                ["Ruff and mypy on the chart tests", "Ruff and mypy on the Argo CD definition tests"],
+            ),
         ],
     ),
     "ci_image": stage(
@@ -201,7 +220,7 @@ stages = {
         "deploy",
         "Guards and login",
         DM,
-        "Stops before any change when the branch, configuration, account, hour or owner is wrong.",
+        "Stops before any change when the branch, configuration, Argo CD inputs, account or hour is wrong.",
         [
             task(
                 "Check environment and branch",
@@ -211,13 +230,18 @@ stages = {
             task("Check out code", "Gets the code.", "Checkout Repository"),
             task(
                 "Check configuration",
-                "Needs AWS_REGION, the two Cognito variables, WebOrigin in parameters/<env>.json, the 3 secrets, and WAF_ACL_ARN in prod.",
+                "Needs AWS_REGION, the two Cognito variables, WebOrigin in parameters/<env>.json and the 3 secrets; reads the organization, configuration repository and parameter names of the registration.",
                 "Validate environment configuration",
             ),
             task(
                 "Set up Python and tools",
                 "Python 3.14, dev requirements, cfn-lint and SAM CLI.",
                 ["Setup Python", "Install tooling (pinned)"],
+            ),
+            task(
+                "Check Argo CD inputs",
+                "argocd_inputs.py check names the first missing or malformed input, never its value: Identity Center instance and Region, admin identity, GitHub App id and key, and WafAclParameterName in prod. No AWS call yet.",
+                "Check the Argo CD inputs",
             ),
             task(
                 "Log in to AWS (OIDC)",
@@ -230,10 +254,24 @@ stages = {
                 "Verify target AWS account",
             ),
             task(
+                "Resolve Argo CD connection",
+                "argocd_inputs.py resolve reads the connection ARN from the baseline SSM parameter (or the fallback secret), checks its format, masks it and hands it to the stack step.",
+                "Resolve the Argo CD connection",
+            ),
+            task(
                 "Check NAT hours",
                 "nat_window.py: dev may start 08:00-20:30 Panama, or any time with keep-up true or ignore_nat_window. prod always passes.",
                 "NAT window preflight",
             ),
+        ],
+    ),
+    "d_stacks": stage(
+        "deploy.yml",
+        "deploy",
+        "Owner, stacks, add-ons",
+        DM,
+        "Plan mode checks change sets and executes nothing; real mode deploys security through argocd, then the Cluster Autoscaler.",
+        [
             task(
                 "Check IaC owner",
                 "iac_owner_guard.py: stops unless free or owned by CloudFormation; unreadable also stops. No Terraform state is configured today.",
@@ -244,15 +282,6 @@ stages = {
                 "Builds .build/rotation/db-rotation.zip with the CA bundle.",
                 "Package the rotation function",
             ),
-        ],
-    ),
-    "d_stacks": stage(
-        "deploy.yml",
-        "deploy",
-        "Stacks and add-ons",
-        DM,
-        "Plan mode checks change sets and executes nothing; real mode deploys security through storage, then the cluster add-ons.",
-        [
             task(
                 "Check Kubernetes version",
                 "eks_latest_version.py fails unless KubernetesVersion is the newest in standard support.",
@@ -261,19 +290,19 @@ stages = {
             ),
             task(
                 "Dry-run change sets",
-                "Creates each change set, applies the removal/replacement guard and deletes it again. The alarms stack is not included.",
+                "Creates each change set up to argocd, applies the removal/replacement guard and deletes it again. The alarms stack is not included.",
                 "Dry run of the stacks, change sets without executing (plan only)",
                 "dry run only",
             ),
             task(
                 "Deploy stacks",
-                "security, network, registry, scheduler*, database, rotation, cluster, deploy, bastion*, storage (*dev only). Guard before each execute; locks the default security group; dev turns the NAT up; prod sets termination protection.",
-                "Deploy the stacks (security through storage)",
+                "security, network, registry, scheduler*, database, rotation, cluster, deploy, bastion*, storage, argocd (*dev only). Guard before each execute; a failed Argo CD capability stops here with its redacted reason; dev turns the NAT up; prod sets termination protection.",
+                "Deploy the stacks (security through argocd)",
                 NDRY,
             ),
             task(
-                "Install cluster add-ons",
-                "CodeBuild runs helm_addons.sh: load balancer controller, operator RBAC, Cluster Autoscaler (chart SHA-256 checked). prod stops on an unaccepted autoscaler version skew.",
+                "Install Cluster Autoscaler",
+                "CodeBuild (command addons) runs helm_addons.sh: only the Cluster Autoscaler now (chart SHA-256 checked, helm --atomic; temporary until spec 003). prod stops on an unaccepted version skew.",
                 "Install the cluster add-ons (CodeBuild, command addons)",
                 NDRY,
             ),
@@ -300,54 +329,191 @@ stages = {
             ),
             task(
                 "Build and push image",
-                "Pushes the image and fails unless the ECR digest equals the build digest.",
+                "Pushes the image and fails unless the ECR digest equals the build digest; the digest is a job output.",
                 "Build and push the image (immutable tag, digest)",
                 NDRY,
             ),
         ],
     ),
-    "d_release": stage(
+    "d_register": stage(
         "deploy.yml",
         "deploy",
-        "Release and alarms",
+        "Register with Argo CD",
         DM,
-        "Migrates the database, upgrades the Helm release by digest, then deploys the alarms. There is no smoke test against the deployed API.",
+        "Registers the environment with Argo CD by names; no stack value goes to Git. Nothing here runs helm or kubectl for the calculator: Argo CD deploys it.",
         [
             task(
-                "Apply migration policy and Job",
-                "CodeBuild runs helm_deploy.sh: it renders and applies the namespace, the service accounts, the migration network policy (egress of the Job; the release adopts it) and the migrate Job, then waits up to 16 minutes for the Job.",
-                "Deploy the release (CodeBuild, command deploy)",
+                "Check commit is pushed",
+                "The commit of the checkout must exist in this repository on GitHub: Argo CD reads the root chart from it.",
+                "Check that the archived commit exists in the repository",
                 NDRY,
             ),
             task(
-                "Upgrade release, wait rollouts",
-                "Same build: helm upgrade --install --atomic --wait by image digest (10 min; a failure rolls back to the previous release), then waits for the rollout of every deployment.",
-                "Deploy the release (CodeBuild, command deploy)",
+                "Read and check values",
+                "CodeBuild (command register) runs argocd_register.sh: refuses if an old Helm release calculator or aws-load-balancer-controller exists, then reads every stack output and SSM parameter it needs and checks its format, before any cluster change.",
+                "Register the environment with Argo CD (CodeBuild, command register)",
                 NDRY,
+            ),
+            task(
+                "Apply registration in order",
+                "Same build: namespaces with Pod Security labels, cluster and namespaced RBAC, the cluster Secret, the AppProjects, the notifications ConfigMap, then the root Application root-eks-<env> with the stack values as Helm parameters.",
+                "Register the environment with Argo CD (CodeBuild, command register)",
+                NDRY,
+            ),
+            task(
+                "Keep recording scripts",
+                "Uploads release_record.py, redaction.py and the controller version file as an artifact (1 day) for the recording jobs.",
+                "Keep the recording scripts for the recording jobs",
+                NDRY,
+            ),
+        ],
+    ),
+    "g_ctrl": stage(
+        "deploy-gitops.yml",
+        "record-controller",
+        "Record controller version",
+        GR,
+        "Writes the AWS Load Balancer Controller chart version to eks/<env>/values.yaml of the configuration repository. No AWS access, no permission of this repository.",
+        [
+            task(
+                "Get recording scripts",
+                "Downloads the artifact of deploy.yml; this job has no checkout of this repository.",
+                "Get the recording scripts",
+            ),
+            task(
+                "Mint GitHub App token",
+                "Fails with the secret name when the App key is missing. A token of one hour, contents write on the configuration repository only.",
+                [
+                    "Check that the GitHub App key is present",
+                    "Mint a token for the configuration repository (one hour)",
+                ],
+            ),
+            task(
+                "Clone configuration repository",
+                "Clones it with that token, without keeping credentials.",
+                "Clone the configuration repository",
+            ),
+            task(
+                "Record controller version",
+                "release_record.py --mode controller: one commit and push (one rebase and retry); equal values mean no commit. Outputs the configuration commit.",
+                "Record the controller version",
+            ),
+        ],
+    ),
+    "g_plat": stage(
+        "deploy-gitops.yml",
+        "status-platform",
+        "Wait for platform",
+        GS,
+        "Waits until Argo CD has synced the recorded commit and the platform Application (the load balancer controller) is Healthy. A failure stops before the release is recorded.",
+        [
+            task(
+                "Check out, set up Python",
+                "Gets the code (no stored credentials) and Python 3.14.",
+                ["Checkout Repository", "Setup Python"],
+            ),
+            task(
+                "Log in to AWS (OIDC)", "Assumes the deployment role of the environment.", "Configure AWS Credentials"
+            ),
+            task("Check AWS account", "A different account stops the run.", "Verify target AWS account"),
+            task(
+                "Wait for platform app",
+                "CodeBuild (command status) runs argocd_status.sh: the root Application reports the configuration commit as Synced, then platform is Synced and Healthy, within 600 s. On failure it prints the redacted sync state, health and events.",
+                "Wait for the platform Application (CodeBuild, command status)",
+            ),
+        ],
+    ),
+    "g_rel": stage(
+        "deploy-gitops.yml",
+        "record-release",
+        "Record the release",
+        GR,
+        "Writes the image digest and the chart commit to eks/<env>/values.yaml of the configuration repository. No AWS access.",
+        [
+            task(
+                "Get recording scripts",
+                "Downloads the artifact of deploy.yml.",
+                "Get the recording scripts",
+            ),
+            task(
+                "Mint GitHub App token",
+                "Fails with the secret name when the App key is missing. A token of one hour, contents write on the configuration repository only.",
+                [
+                    "Check that the GitHub App key is present",
+                    "Mint a token for the configuration repository (one hour)",
+                ],
+            ),
+            task(
+                "Clone configuration repository",
+                "Clones it with that token, without keeping credentials.",
+                "Clone the configuration repository",
+            ),
+            task(
+                "Record the release",
+                "release_record.py --mode release: image digest and chart commit; prod only from main. One commit and push; outputs the configuration commit.",
+                "Record the release",
+            ),
+        ],
+    ),
+    "g_calc": stage(
+        "deploy-gitops.yml",
+        "status-calculator",
+        "Wait for calculator",
+        GS,
+        "Waits until Argo CD has synced the release (migration hook first) and the calculator is Healthy, then publishes the load balancer address.",
+        [
+            task(
+                "Check out, set up Python",
+                "Gets the code (no stored credentials) and Python 3.14.",
+                ["Checkout Repository", "Setup Python"],
+            ),
+            task(
+                "Log in to AWS (OIDC)", "Assumes the deployment role of the environment.", "Configure AWS Credentials"
+            ),
+            task("Check AWS account", "A different account stops the run.", "Verify target AWS account"),
+            task(
+                "Wait for calculator app",
+                "CodeBuild (command status) runs argocd_status.sh: root Synced at the commit, then calculator Synced and Healthy within 900 s (the PreSync migrate Job runs first). On failure it prints the state, the failed migration log and events, redacted.",
+                "Wait for the calculator Application (CodeBuild, command status)",
             ),
             task(
                 "Publish API registration",
-                "Same build: waits up to 5 minutes for the load balancer address, then writes and tags the dns-name and hosted-zone-id parameters of the shared edge in SSM.",
-                "Deploy the release (CodeBuild, command deploy)",
-                NDRY,
+                "Same build: waits up to 5 minutes for the Ingress address, then writes and tags the dns-name and hosted-zone-id parameters of the shared edge in SSM.",
+                "Wait for the calculator Application (CodeBuild, command status)",
             ),
+        ],
+    ),
+    "f_finish": stage(
+        "deploy.yml",
+        "finish",
+        "Alarms and summary",
+        "ubuntu-latest, 40 min, environment: dev|prod, needs gitops; real runs only",
+        "Deploys the last stack, alarms, once Argo CD has created the load balancer and target groups, then writes the next steps.",
+        [
+            task(
+                "Check out, set up Python",
+                "Gets the code and Python 3.14.",
+                ["Checkout Repository", "Setup Python"],
+            ),
+            task(
+                "Log in to AWS (OIDC)", "Assumes the deployment role of the environment.", "Configure AWS Credentials"
+            ),
+            task("Check AWS account", "A different account stops the run.", "Verify target AWS account"),
             task(
                 "Find alarm targets",
                 "Finds the node group, load balancer and target groups by tag, enables the group metric and builds the weekly reminder text.",
                 "Discover the alarm dimensions and build the reminder",
-                NDRY,
             ),
             task(
                 "Deploy alarms stack",
                 "cfn_deploy.py --only alarms, with the same change set guard.",
                 "Deploy the alarms stack",
-                NDRY,
             ),
             task(
                 "Write next steps",
-                "Summary: confirm the SNS e-mail; in dev also run Deploy DEV in shared-resources.",
+                "Summary: run Deploy DEV in shared-resources (new address), confirm the SNS e-mail; failed-sync notices of Argo CD go to the same topic.",
                 "Deployment summary",
-                "success and not a dry run",
+                "success",
             ),
         ],
     ),
@@ -356,7 +522,7 @@ stages = {
         "destroy",
         "Guards and owner",
         XM,
-        "Checks the branch, the typed name, the account and what owns dev. Nothing is changed.",
+        "Checks the branch, the typed name, the configuration, the account and what owns dev. Nothing is changed.",
         [
             task("Check out code", "Gets the code.", "Checkout Repository"),
             task(
@@ -366,7 +532,7 @@ stages = {
             ),
             task(
                 "Check configuration",
-                "Needs AWS_REGION and the secrets ROLE_ARN and AWS_ACCOUNT_ID.",
+                "Needs AWS_REGION and the secrets ROLE_ARN and AWS_ACCOUNT_ID; in mode destroy also ARGOCD_IDC_REGION and BaselineConnectionParameterName in parameters/dev.json, which the leftover check needs.",
                 "Validate environment configuration",
             ),
             task("Set up Python", "Python 3.14.", "Setup Python"),
@@ -379,8 +545,8 @@ stages = {
             ),
             task(
                 "Report owner",
-                "Prints owner and IAC_TOOL (information only); owner terraform would stop here, but no Terraform state is configured today.",
-                "Owner and IAC_TOOL",
+                "Prints the detected owner (information only); owner terraform would stop here, but no Terraform state is configured today.",
+                "Owner of dev",
             ),
             task(
                 "Report nothing deployed",
@@ -395,17 +561,23 @@ stages = {
         "destroy",
         "Plan and destroy",
         XM,
-        "Always lists what would go; removes it only in mode destroy, then checks for leftovers.",
+        "Always lists what would go; removes it only in mode destroy, then checks for leftovers. The configuration repository and the baseline connection are never touched.",
         [
             task(
                 "Plan destruction",
-                "Lists each stack in reverse order: resources, what is retained, what blocks a delete. Read-only.",
+                "Lists each stack in reverse order (resources, what is retained, what blocks a delete) and the unregister steps. Read-only.",
                 "Plan the destruction (CloudFormation)",
                 CFN,
             ),
             task(
-                "Destroy",
-                "NAT up, CodeBuild helm_uninstall.sh, wait (20 min) for the load balancer to go, remove the SSM registration, then per stack: protection off, empty buckets/ECR, delete, wait. Last: RDS Proxy log group.",
+                "Unregister from Argo CD",
+                "NAT up, then one CodeBuild build (command unregister) per step of argocd_unregister.sh: root (no cascade), calculator (cascade; waits for its load balancer), then a wait of up to 20 min for load balancer, target groups and security groups, autoscaler, platform (fails while any Ingress exists), leftovers.",
+                "Destroy (CloudFormation)",
+                "mode is destroy and " + CFN,
+            ),
+            task(
+                "Delete stacks",
+                "Removes the SSM registration, deletes the argocd stack first, then the others in reverse order: protection off, empty buckets/ECR, delete, wait. Last: RDS Proxy log group.",
                 "Destroy (CloudFormation)",
                 "mode is destroy and " + CFN,
             ),
@@ -417,7 +589,7 @@ stages = {
             ),
             task(
                 "Check for leftovers",
-                "post_destroy_check.py: up to 4 passes, 60 s apart; fails if anything unexpected is left.",
+                "post_destroy_check.py: up to 4 passes, 60 s apart, also the Argo CD capability, role, rule, queue, alarm, access entry and Identity Center application. Exit 0 clean, 1 left, 2 read failed, 3 INCOMPLETE.",
                 "Verify nothing is left behind",
                 "mode is destroy",
             ),
@@ -463,8 +635,12 @@ files = {
         "triggers": ["push to main", "manual, effective from main only"],
     },
     "deploy.yml": {
-        "role": "The reusable deployment for dev and prod (one job).",
+        "role": "The reusable deployment for dev and prod: job deploy (guards, stacks, image, Argo CD registration), job gitops (calls deploy-gitops.yml), job finish (alarms). A dry run runs only deploy.",
         "triggers": ["called by deploy-dev.yml (once) and deploy-prod.yml (dry run, then real)"],
+    },
+    "deploy-gitops.yml": {
+        "role": "Records into the configuration repository and waits for Argo CD: controller version, platform, release, calculator. One concurrency group per configuration repository (dev and prod share it).",
+        "triggers": ["called by deploy.yml (job gitops), real runs only"],
     },
     "destroy-dev.yml": {
         "role": "Manual teardown of dev: plan by default, typed confirmation to destroy. prod has no destroy workflow.",

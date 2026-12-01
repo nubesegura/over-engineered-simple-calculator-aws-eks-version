@@ -1,0 +1,25 @@
+# Read access of the bastion group to the Argo CD Applications and AppProjects, so that the first look at a failed
+# rollout needs no build. Only these two kinds, only get, list and watch: no Secret, no other group, no write.
+# Applied by register (not by chart-addons/operator-rbac.yaml: the platform project must not widen). The group is the
+# one attached to the bastion access entry (templates/bastion.yaml).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: oecalc-operator-argocd-read
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [applications, appprojects]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oecalc-operator-argocd-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: oecalc-operator-argocd-read
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: calc-operator-readonly

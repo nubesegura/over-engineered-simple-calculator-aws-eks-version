@@ -11,6 +11,7 @@ from typing import Any
 from layout import OTH
 
 # Unit -> (column, row) in the Stacks scene (build.py places them below the VPC), and what it is for (deploy order comes from templates/stacks.json).
+# pos None: the stack is built but not deployed yet; the page lists it in the table (with "tool") and does not draw it.
 UNITS: dict[str, dict[str, Any]] = {
     "security": {
         "pos": (0, 0),
@@ -46,15 +47,19 @@ UNITS: dict[str, dict[str, Any]] = {
     },
     "deploy": {
         "pos": (2, 1),
-        "desc": "The CodeBuild project that runs helm and kubectl inside the VPC, its role, and the cluster admin access entry.",
+        "desc": "The CodeBuild project that runs the addons, register, status and unregister commands inside the VPC, its role, and the cluster admin access entry.",
     },
     "bastion": {
         "pos": (3, 1),
         "desc": "dev only (EnableBastion): the Session Manager bastion, its read-only access entry and the session logs.",
     },
-    "alarms": {
+    "argocd": {
         "pos": (4, 1),
-        "desc": "17 alarms, the AWS Health rule and the weekly reminder. Deployed last, after the Helm release, because it finds the load balancer and target groups by tag.",
+        "desc": "The EKS capability for Argo CD (managed, outside the VPC) and its role, and the rule that sends failed-sync and degraded-health notices to the alerts topic, with its dead-letter queue and alarm. Deleted first by the destroy, after the unregister builds.",
+    },
+    "alarms": {
+        "pos": (5, 1),
+        "desc": "17 alarms, the AWS Health rule and the weekly reminder. Deployed last (job finish), after Argo CD has synced the release, because it finds the load balancer and target groups by tag.",
     },
 }
 
@@ -68,15 +73,9 @@ OTHER: dict[str, dict[str, Any]] = {
     },
     "s_shared": {
         "slot": OTH(580),
-        "title": "Shared edge",
-        "sub": "other repo",
-        "detail": "Other repository. Owns the API host name, the certificate (read here from /oecalc/<env>/api-certificate-arn) and the weighted Route 53 records; reads /oecalc/<env>/api-backends/eks/*.",
-    },
-    "s_web": {
-        "slot": OTH(660),
-        "title": "Web page",
-        "sub": "Cognito pool",
-        "detail": "Other repository. Owns the web page and the Cognito user pool whose pool id and app client id this repository receives as GitHub variables.",
+        "title": "Other repos",
+        "sub": "edge, web page",
+        "detail": "Shared edge (other repository): owns the API host name, the certificate (read here from /oecalc/<env>/api-certificate-arn) and the weighted Route 53 records; reads /oecalc/<env>/api-backends/eks/*.\nWeb page (other repository): owns the web page and the Cognito user pool whose pool id and app client id this repository receives as GitHub variables.",
     },
 }
 
@@ -113,19 +112,19 @@ STEPS: list[dict[str, Any]] = [
         "text": "The ingestion bucket and queues, plus the ingest Pod Identity association, which needs the cluster name.",
     },
     {
-        "units": [],
-        "title": "Not a stack: add-ons, image and release",
-        "text": "Between storage and alarms the pipeline runs CodeBuild (add-ons), pushes the image and runs CodeBuild again (migration and Helm release). Nothing of that is a CloudFormation stack.",
+        "units": ["argocd"],
+        "title": "argocd",
+        "text": "The Argo CD capability needs the cluster, and the data key and the alerts topic of security. Its change set guard has no replacement exception: a change of a create-only property stops the deployment.",
     },
     {
         "units": ["alarms"],
         "title": "alarms, last",
-        "text": "Deployed after the release, because its dimensions (node group, load balancer, target groups) are found by tag once Helm and the controller have created them.",
+        "text": "Between argocd and alarms the pipeline installs the Cluster Autoscaler, pushes the image, registers the environment with Argo CD, records the release and waits for the sync; none of that is a stack. alarms comes after, because its dimensions (node group, load balancer, target groups) are found by tag once the controller has created them.",
     },
     {
         "units": "all",
         "title": "The whole set",
-        "text": "Eleven stacks per environment (nine in prod, where scheduler and bastion are skipped), named stk-useast2-oecalc-eks-<unit>-<env>. List one with aws cloudformation list-stack-resources --stack-name <name>; the table below lists every resource from the templates.",
+        "text": "Twelve stacks per environment (ten in prod, where scheduler and bastion are skipped), named stk-useast2-oecalc-eks-<unit>-<env>. List one with aws cloudformation list-stack-resources --stack-name <name>; the table below lists every resource from the templates.",
     },
 ]
 
@@ -281,7 +280,10 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
         "MetricsServerAddon": ("Managed add-on metrics-server: CPU metrics for the autoscalers.", "g_addons"),
         "LbcRole": ("Role of the AWS Load Balancer Controller.", "p_lbc"),
         "LbcRolePolicy": ("Load balancer permissions with tag conditions.", "p_lbc"),
-        "LbcAssociation": ("Pod Identity: kube-system/aws-load-balancer-controller to its role.", "p_lbc"),
+        "LbcAssociation": (
+            "Pod Identity: aws-load-balancer-controller/aws-load-balancer-controller to its role.",
+            "p_lbc",
+        ),
         "AutoscalerRole": ("Role of the Cluster Autoscaler.", "p_lbc"),
         "AutoscalerReadPolicy": ("Read the Auto Scaling groups and instance types.", "p_lbc"),
         "AutoscalerWritePolicy": ("Change the size of this node group only (tag condition).", "p_lbc"),
@@ -324,6 +326,20 @@ RESOURCES: dict[str, dict[str, tuple[str, str]]] = {
         "IngestRole": ("Role of the ingestion worker: queue, the four prefixes, application secret, alerts.", "i_ing"),
         "IngestRolePolicy": ("Permissions of the ingest role.", "i_ing"),
         "IngestAssociation": ("Pod Identity: calculator/ingest to the ingest role.", "i_ing"),
+    },
+    "argocd": {
+        "CapabilityRole": (
+            "Role of the Argo CD capability: read-only use of the GitHub connection for this repository and the configuration repository, and PutEvents on the default bus under one source.",
+            "",
+        ),
+        "ArgoCdCapability": (
+            "Managed Argo CD (EKS capability, namespace argocd) with IAM Identity Center sign-in; only the owner is mapped, to ADMIN.",
+            "",
+        ),
+        "SyncEventsDeadLetterQueue": ("Dead-letter queue of the failed-sync rule, encrypted with the data key.", ""),
+        "SyncEventsDeadLetterQueuePolicy": ("Only the failed-sync rule may send to it; TLS only.", ""),
+        "SyncRule": ("Failed syncs and degraded health of the Argo CD applications to the alerts topic.", ""),
+        "SyncEventsDeadLetterAlarm": ("A failed-sync notice reached the dead-letter queue.", ""),
     },
     "alarms": {
         "NodesInServiceAlarm": ("Fewer nodes in service than the minimum.", ""),

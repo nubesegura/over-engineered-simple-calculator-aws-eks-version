@@ -521,7 +521,7 @@ node(
     "git-repository-light",
     "Pipeline",
     "deploy.yml",
-    "deploy.yml, called by Deploy DEV (started by hand) or Deploy PROD (push to main: a dry-run plan job, then the apply job). No official icon for GitHub: generic Git repository icon.",
+    "deploy.yml and deploy-gitops.yml, called by Deploy DEV (started by hand) or Deploy PROD (push to main: a dry-run plan, then the real run). No official icon for GitHub: generic Git repository icon.",
 )
 node(
     "d_oidc",
@@ -533,13 +533,13 @@ node(
     "The AWS role in the GitHub secret ROLE_ARN, assumed with the OIDC token of the run; no AWS keys are stored. It is defined outside this repository: its permissions are not in this code.",
 )
 node(
-    "d_art",
-    OTH(266),
-    "data",
-    "s3-bucket",
-    "SAM bucket",
-    "source archive",
-    "The SAM artifact bucket (stack aws-sam-cli-managed-default, created by the SAM CLI, not by this repository). The source archive goes under <repo-name>/<env>/.",
+    "d_cfg",
+    OTH(410),
+    "ops",
+    "git-repository-light",
+    "Config repo",
+    "values per env",
+    "The configuration repository (another repository of the organization). The recording jobs write the controller version, the image digest and the chart commit there with a GitHub App token of one hour; no stack value is stored in it. No official icon for GitHub: generic Git repository icon.",
 )
 node(
     "d_cfn",
@@ -560,13 +560,22 @@ node(
     "ecr-useast2-oecalc-eks-<env>: one image for every workload, scan on push, immutable tags, keep the last 10. Deployments use the digest only.",
 )
 node(
+    "d_argo",
+    R(194),
+    "ops",
+    "eks",
+    "Argo CD",
+    "EKS capability",
+    "The managed Argo CD of the argocd stack (AWS::EKS::Capability, namespace argocd), outside the VPC. It reads this repository and the configuration repository through the GitHub connection of the accounts baseline and syncs the Applications root, platform and calculator.",
+)
+node(
     "d_cb",
     A(146),
     "ops",
     "codebuild",
     "CodeBuild",
     "private subnets",
-    "cbp-useast2-oecalc-eks-deploy-<env> (deploy stack): ARM small, one build at a time, 30 minute timeout, fixed buildspec (scripts/buildspec.yml). Service role iamr-useast2-oecalc-eks-deploy-<env>, which only this project can assume.",
+    "cbp-useast2-oecalc-eks-deploy-<env> (deploy stack): ARM small, one build at a time, 30 minute timeout, fixed buildspec (scripts/buildspec.yml) with the commands addons, register, status and unregister. The source archive comes from the SAM artifact bucket with its SHA-256.",
 )
 node(
     "d_api",
@@ -575,16 +584,7 @@ node(
     "eks",
     "EKS API",
     "private endpoint",
-    "Kubernetes API of eksc-useast2-oecalc-<env>: private endpoint only, authentication mode API. The cluster security group admits 443 from CodeBuild and the bastion.",
-)
-node(
-    "d_agent",
-    ET(),
-    "auth",
-    "iam-temporary-security-credential",
-    "Identity agent",
-    "add-on, per node",
-    "eks-pod-identity-agent (EKS managed add-on of the cluster stack). Pods ask it for the credentials of the IAM role associated with their service account.",
+    "Kubernetes API of eksc-useast2-oecalc-<env>: private endpoint only, authentication mode API. The cluster security group admits 443 from CodeBuild and the bastion; Argo CD reaches it as a managed capability.",
 )
 node(
     "d_job",
@@ -592,8 +592,8 @@ node(
     "compute",
     "generic-application-light",
     "Migration Job",
-    "migrate-r<run id>",
-    "Job rendered from chart/templates/migrate-job.yaml with the run id; backoffLimit 0, deadline 900 s, service account migrate. Applied with kubectl before the release.",
+    "PreSync hook",
+    "Job from chart/templates/migrate-job.yaml: Argo CD PreSync hook, wave 0, recreated on every sync; backoffLimit 0, service account migrate.",
 )
 node(
     "d_np",
@@ -602,25 +602,25 @@ node(
     "firewall-light",
     "migrate-network",
     "NetworkPolicy",
-    "chart/templates/migrate-networkpolicy.yaml: egress of the Job only (DNS, database port, HTTPS outside the VPC, the identity agent), no ingress. Rendered in every release. No official icon for a NetworkPolicy: generic firewall icon.",
+    "chart/templates/migrate-networkpolicy.yaml: PreSync hook, wave -1, before the Job. Egress of the Job only (DNS, database port, HTTPS outside the VPC, the identity agent), no ingress. No official icon for a NetworkPolicy: generic firewall icon.",
 )
 node(
-    "d_helm",
+    "d_app",
     NS(2),
     "ops",
     "documents-light",
-    "Helm release",
+    "Application",
     "calculator",
-    "Release calculator in namespace calculator: Deployments, Services, HPAs, PodDisruptionBudgets (prod), NetworkPolicies, service accounts, quota and the two Ingress objects. No official icon for Helm: generic documents icon.",
+    "Argo CD Application calculator (chart/ at the recorded commit, image by digest): Deployments, Services, HPAs, PodDisruptionBudgets (prod), NetworkPolicies, service accounts, quota and the two Ingress objects. No official icon for an Argo CD Application: generic documents icon.",
 )
 node(
     "d_sec",
-    R(250),
+    R(266),
     "data",
     "secrets-manager",
     "Secrets Manager",
     "master + app secret",
-    "The migrate role may read the master secret (managed by RDS) and the application secret, to create and update the user calc_app.",
+    "The migrate role may read the master secret (managed by RDS) and the application secret, to create and update the user calc_app. Its credentials come from the Pod Identity agent of the node.",
 )
 node(
     "d_db",
@@ -638,7 +638,7 @@ node(
     "ssm-parameter-store",
     "SSM parameters",
     "api-backends/eks",
-    "/oecalc/<env>/api-backends/eks/dns-name and hosted-zone-id, written by scripts/helm_deploy.sh after the rollout; only the CodeBuild role may write that path. shared-resources reads them to build its weighted record.",
+    "/oecalc/<env>/api-backends/eks/dns-name and hosted-zone-id, written by scripts/argocd_status.sh (command status of the calculator) once the Ingress has an address; only the CodeBuild role may write that path. shared-resources reads them to build its weighted record.",
 )
 edge("d_gha_oidc", "d_gha", "d_oidc", "event", "", fromSide="r", toSide="l")
 edge("d_oidc_cfn", "d_oidc", "d_cfn", "control", "change sets", fromSide="r", toSide="l", labelAt=0.5)
@@ -654,84 +654,83 @@ edge(
     via=[[1154, 95]],
     labelAt=0.6,
 )
+edge("d_oidc_cb", "d_oidc", "d_cb", "control", "StartBuild", fromSide="b", toSide="l", fromAt=0.85, labelAt=0.72)
+edge("d_cb_api", "d_cb", "d_api", "control", "", fromSide="r", toSide="l")
+edge("d_gha_cfg", "d_gha", "d_cfg", "control", "record", fromSide="b", toSide="l", fromAt=0.5, labelAt=0.8)
 edge(
-    "d_oidc_art",
-    "d_oidc",
-    "d_art",
-    "data",
-    "upload archive",
-    fromSide="b",
-    toSide="t",
-    fromAt=0.3,
-    toAt=0.3,
+    "d_argo_cfg",
+    "d_argo",
+    "d_cfg",
+    "call",
+    "read through the connection",
+    fromSide="r",
+    toSide="r",
+    via=[[1378, 222], [1378, 652], [362, 652], [362, 438]],
     labelAt=0.5,
 )
-edge("d_oidc_cb", "d_oidc", "d_cb", "control", "StartBuild", fromSide="b", toSide="l", fromAt=0.85, labelAt=0.72)
-edge("d_cb_art", "d_cb", "d_art", "data", "download, SHA-256", fromSide="b", toSide="r", fromAt=0.5, labelAt=0.75)
-edge("d_cb_api", "d_cb", "d_api", "call", "", fromSide="r", toSide="l")
-edge("d_api_job", "d_api", "d_job", "control", "apply", fromSide="b", toSide="l", fromAt=0.8, labelAt=0.75)
-edge("d_api_np", "d_api", "d_np", "control", "apply", fromSide="b", toSide="l", fromAt=0.5, labelAt=0.85)
-edge("d_api_helm", "d_api", "d_helm", "control", "helm upgrade", fromSide="b", toSide="l", fromAt=0.2, labelAt=0.85)
-edge("d_job_agent", "d_job", "d_agent", "call", "credentials", fromSide="t", toSide="b", fromAt=0.9, toAt=0.9)
+edge("d_argo_api", "d_argo", "d_api", "control", "sync", fromSide="l", toSide="t", fromAt=0.5, toAt=0.8, labelAt=0.3)
+edge("d_api_np", "d_api", "d_np", "control", "wave -1", fromSide="b", toSide="l", fromAt=0.5, labelAt=0.85)
+edge("d_api_job", "d_api", "d_job", "control", "wave 0", fromSide="b", toSide="l", fromAt=0.8, labelAt=0.75)
+edge("d_api_app", "d_api", "d_app", "control", "sync", fromSide="b", toSide="l", fromAt=0.2, labelAt=0.85)
 edge("d_job_sec", "d_job", "d_sec", "call", "read secrets", fromSide="r", toSide="l", labelAt=0.75)
 edge("d_job_db", "d_job", "d_db", "call", "SQL, master user", fromSide="r", toSide="l", fromAt=0.85, labelAt=0.6)
-edge("d_helm_np", "d_helm", "d_np", "event", "adopts", fromSide="t", toSide="b", fromAt=0.3, toAt=0.3, labelSide=-1)
 edge(
     "d_cb_ssm", "d_cb", "d_ssm", "control", "register load balancer", fromSide="b", toSide="l", fromAt=0.85, labelAt=0.7
 )
 scene(
     "4. Release with migration",
-    "A deployment of dev or prod: stacks, image, then CodeBuild inside the VPC runs the migration Job and the Helm upgrade against the private cluster API.",
+    "A deployment of dev or prod since spec 002: stacks and image, then CodeBuild registers the environment with Argo CD, the pipeline records the release in the configuration repository, and Argo CD syncs it: migration hook first, then the pods.",
     [
         step(
             "The workflow gets a short-lived AWS role",
-            "Deploy exchanges the GitHub OIDC token of the run for the role in the ROLE_ARN secret; no AWS keys are stored. It then checks the target account and that Terraform owns nothing in the environment.",
+            "Deploy checks the Argo CD inputs, then exchanges the GitHub OIDC token of the run for the role in the ROLE_ARN secret; no AWS keys are stored. It checks the target account and that Terraform owns nothing in the environment.",
             flow=["d_gha_oidc"],
         ),
         step(
             "Stacks change only through guarded change sets",
-            "scripts/cfn_deploy.py deploys security through storage with change sets; a removal or replacement that is not allowed for that unit stops the run before anything is executed. prod runs the same change sets as a dry run first.",
+            "scripts/cfn_deploy.py deploys security through argocd with change sets; a removal or replacement that is not allowed for that unit stops the run before anything is executed. The argocd stack creates the Argo CD capability. prod runs the same change sets as a dry run first.",
             flow=["d_oidc_cfn"],
         ),
         step(
-            "Add-ons first, then the image",
-            "A first CodeBuild run (command addons) installs the AWS Load Balancer Controller and the Cluster Autoscaler. The image is then built for arm64, pushed with an immutable tag and referenced from here on by its digest only.",
+            "Autoscaler, then the image",
+            "A CodeBuild run (command addons) installs only the Cluster Autoscaler, the last Helm release of the build (until spec 003). The image is then built for arm64, pushed with an immutable tag and referenced from here on by its digest only.",
             flow=["d_oidc_ecr"],
         ),
         step(
-            "The source goes to CodeBuild with its checksum",
-            "The chart and the scripts are zipped, uploaded to the SAM artifact bucket, and StartBuild runs with DEPLOY_COMMAND=deploy and the SHA-256 of the archive. The buildspec is fixed in the project; it is not read from the archive.",
-            flow=[["d_oidc_art", "d_oidc_cb"]],
+            "CodeBuild registers the environment",
+            "StartBuild with command register: the build verifies the SHA-256 of the source archive and runs scripts/argocd_register.sh against the private API. It reads every stack value itself and applies namespaces, RBAC, the cluster Secret, the AppProjects, the notifications and the root Application.",
+            flow=["d_oidc_cb", "d_cb_api"],
         ),
         step(
-            "CodeBuild verifies and calls the private API",
-            "Inside the VPC the build downloads the archive again and refuses to run if the SHA-256 differs, installs pinned kubectl and helm, and calls the private endpoint on 443 as the only cluster administrator.",
-            flow=["d_cb_art", "d_cb_api"],
+            "The release is recorded in Git",
+            "The recording jobs commit to the configuration repository with a GitHub App token of one hour: first the controller version (and a status build waits for the platform Application), then the image digest and the chart commit.",
+            flow=["d_gha_cfg"],
+        ),
+        step(
+            "Argo CD reads the commit and syncs",
+            "The capability reads the configuration repository and the chart of this repository through the baseline GitHub connection, and syncs the calculator Application on the cluster. The pipeline never runs helm or kubectl for the calculator.",
+            flow=["d_argo_cfg", "~d_argo_cfg", "d_argo_api"],
         ),
         step(
             "The policy first, then the migration Job",
-            "scripts/helm_deploy.sh renders the namespace, the service accounts, the migrate-network policy and the Job migrate-r<run id>, and applies them with kubectl. The policy must exist before the Job starts, because the namespace denies all traffic by default.",
-            flow=[["d_api_np", "d_api_job"]],
-        ),
-        step(
-            "The Job gets AWS credentials from Pod Identity",
-            "The Job runs as service account migrate. Its policy allows the node's identity agent, which returns credentials of the migrate role; that role may read the master and the application secrets.",
-            flow=["d_job_agent", "~d_job_agent", "d_job_sec"],
+            "The PreSync hooks run in waves: the service account migrate (-2), the migrate-network policy (-1) and the Job (0). The policy must exist before the Job starts, because the namespace denies all traffic by default.",
+            flow=["d_api_np", "d_api_job"],
         ),
         step(
             "The Job migrates the database directly",
-            "With the master user the Job connects straight to the instance, applies the versioned SQL files and sets up the user calc_app. The script waits up to 16 minutes; a failed Job stops the deployment and the release is not touched.",
-            flow=["d_job_db"],
+            "With credentials of the migrate role from Pod Identity, the Job reads the secrets, connects straight to the instance with the master user, applies the versioned SQL files and sets up the user calc_app. A failed Job fails the sync and the pods are not changed.",
+            flow=["d_job_sec", "d_job_db"],
             nodes={"d_job": {"badge": "SUCCEEDED", "bk": "ok"}},
         ),
         step(
-            "helm upgrade, rollout, registration",
-            "helm upgrade --install --atomic --wait (with the Job disabled in the release) rolls out the pods and adopts the policy; a failed rollout rolls back. The load balancer address is published for shared-resources, and the alarms stack is deployed last.",
-            flow=["d_api_helm", "d_helm_np", "d_cb_ssm"],
-            nodes={"d_helm": {"badge": "NEW REVISION", "bk": "ok"}},
+            "Rollout, wait, registration",
+            "Argo CD rolls out the pods. A status build waits until the Application is Synced and Healthy and the Ingress has an address, then publishes the load balancer for shared-resources. The alarms stack is deployed last, by the job finish.",
+            flow=["d_api_app", "d_cb_ssm"],
+            nodes={"d_app": {"badge": "SYNCED", "bk": "ok"}},
         ),
     ],
 )
+
 
 # =====================================================================================================
 # 5. Release failure (missing migrate policy, fixed in commit 9e22e2f)
@@ -744,7 +743,7 @@ node(
     "codebuild",
     "CodeBuild",
     "command deploy",
-    "The deployment build running scripts/helm_deploy.sh.",
+    "The deployment build of that time, running scripts/helm_deploy.sh (removed by spec 002: Argo CD deploys now).",
 )
 node(
     "f_api",
@@ -789,7 +788,7 @@ node(
     "documents-light",
     "Helm release",
     "calculator",
-    "The release calculator. A failed migration stops scripts/helm_deploy.sh before helm upgrade, so the release stays as it was.",
+    "The release calculator of that time. A failed migration stopped scripts/helm_deploy.sh (since removed) before helm upgrade, so the release stayed as it was.",
     badge="REVISION 1",
     bk="ok",
 )
@@ -834,7 +833,7 @@ edge("f_job_db", "f_job", "f_db", "call", "SQL", fromSide="r", toSide="l", fromA
 edge("f_helm_np", "f_helm", "f_np", "event", "adopts", fromSide="t", toSide="b", fromAt=0.3, toAt=0.3, labelSide=-1)
 scene(
     "5. Release failure (fixed)",
-    "What broke the dev releases after the first one, why the release itself stayed safe, and the fix of commit 9e22e2f.",
+    "What broke the dev releases after the first one, why the release itself stayed safe, and the fix of commit 9e22e2f. This happened on the Helm path that spec 002 replaced with Argo CD.",
     [
         step(
             "The first release adds a default deny",
@@ -861,13 +860,13 @@ scene(
         ),
         step(
             "The deployment stopped before the release",
-            "helm_deploy.sh saw the failed Job, printed its log and exited with 'migration failed, the release was not touched'. The release stayed at revision 1: the safe outcome by design.",
+            "helm_deploy.sh (the script of that time) saw the failed Job, printed its log and exited with 'migration failed, the release was not touched'. The release stayed at revision 1: the safe outcome by design.",
             nodes={"f_cb": {"badge": "FAILED", "bk": "bad"}},
             pulse=["f_helm"],
         ),
         step(
             "The fix: the policy is part of every release",
-            "migrate-networkpolicy.yaml is now rendered whatever migrate.enabled says and is applied together with the Job, before it starts. It carries the Helm ownership annotations, so the release adopts it and keeps it.",
+            "migrate-networkpolicy.yaml was made unconditional and applied together with the Job, before it starts. Since spec 002 it is an Argo CD PreSync hook of wave -1, after the service account and before the Job (wave 0), in every sync.",
             nodes={
                 "f_np": {"mode": "normal", "badge": "APPLIED", "bk": "ok"},
                 "f_job": {"mode": "normal", "badge": ""},
@@ -884,7 +883,7 @@ scene(
         ),
         step(
             "The rule to remember",
-            "Under a default deny, every new kind of pod needs its own allow policy in the same apply, and anything applied outside Helm must be adoptable by the release. Chart tests now check that a release without the Job still carries migrate-network.",
+            "Under a default deny, every new kind of pod needs its own allow policy, applied before the pod starts. Chart tests check that the policy is rendered whatever migrate.enabled says and that its hook wave comes before the Job.",
             pulse=["f_np", "f_deny"],
         ),
     ],
@@ -948,7 +947,7 @@ node(
     "iam-permissions",
     "Access entries",
     "layer 4: entries",
-    "AuthenticationMode API, BootstrapClusterCreatorAdminPermissions false. Entries: CodeBuild role with AmazonEKSClusterAdminPolicy (cluster); bastion role with AmazonEKSViewPolicy (cluster) and the group calc-operator-readonly. Generic IAM permissions icon.",
+    "AuthenticationMode API, BootstrapClusterCreatorAdminPermissions false. Entries: CodeBuild role with AmazonEKSClusterAdminPolicy (cluster); bastion role with AmazonEKSViewPolicy (cluster) and the group calc-operator-readonly; the Argo CD capability role, whose entry the capability creates itself (not a template resource). Generic IAM permissions icon.",
 )
 node(
     "g_rbac",
@@ -957,7 +956,7 @@ node(
     "credentials-light",
     "Kubernetes RBAC",
     "layer 5: rights",
-    "Access policies grant Kubernetes permissions; chart-addons/operator-rbac.yaml binds the group calc-operator-readonly to a ClusterRole that reads nodes and node metrics. No official icon: generic credentials icon.",
+    "Access policies grant Kubernetes permissions; chart-addons/operator-rbac.yaml binds the group calc-operator-readonly to a ClusterRole that reads nodes and node metrics; gitops/rbac binds the Argo CD capability role to its Roles and ClusterRoles (applied by register). No official icon: generic credentials icon.",
 )
 node(
     "g_addons",
@@ -975,7 +974,7 @@ node(
     "iam-temporary-security-credential",
     "Pod Identity",
     "layer 8: AWS",
-    "Pod Identity associations (cluster and storage stacks): kube-system/aws-load-balancer-controller, kube-system/cluster-autoscaler, calculator/calc, calculator/history, calculator/migrate, calculator/ingest, each to its own role.",
+    "Pod Identity associations (cluster and storage stacks): aws-load-balancer-controller/aws-load-balancer-controller, kube-system/cluster-autoscaler, calculator/calc, calculator/history, calculator/migrate, calculator/ingest, each to its own role.",
 )
 node(
     "g_adm",
@@ -1000,9 +999,9 @@ node(
     NS(2),
     "ops",
     "documents-light",
-    "Helm releases",
+    "Argo CD and Helm",
     "layer 7: ownership",
-    "calculator (namespace calculator); aws-load-balancer-controller and cluster-autoscaler (kube-system). Installed by CodeBuild with --atomic.",
+    "Argo CD Applications calculator (namespace calculator) and platform (the load balancer controller in namespace aws-load-balancer-controller, and the operator RBAC); the Helm release cluster-autoscaler (kube-system), installed by CodeBuild with --atomic. No official icon: generic documents icon.",
 )
 node(
     "g_np",
@@ -1028,7 +1027,7 @@ scene(
     [
         step(
             "Three kinds of actor",
-            "The deployment pipeline, the owner through the bastion, and the running pods. The nodes (kubelet) and the kube-system controllers also call the API with their own RBAC. There is no public API endpoint and no console or laptop access to Kubernetes.",
+            "The deployment pipeline (through CodeBuild and the Argo CD capability), the owner through the bastion, and the running pods. The nodes (kubelet) and the cluster controllers also call the API with their own RBAC. There is no public API endpoint and no console or laptop access to Kubernetes.",
             pulse=["g_gha", "g_owner", "g_pod"],
         ),
         step(
@@ -1048,12 +1047,12 @@ scene(
         ),
         step(
             "Layer 4: EKS access entries",
-            "Authentication mode API: no aws-auth ConfigMap, no automatic admin for whoever created the cluster. Two entries exist, CodeBuild as cluster admin and the bastion as viewer; any other IAM principal is unknown to Kubernetes.",
+            "Authentication mode API: no aws-auth ConfigMap, no automatic admin for whoever created the cluster. Three entries exist: CodeBuild as cluster admin, the bastion as viewer and the Argo CD capability role, created by the capability; any other IAM principal is unknown to Kubernetes.",
             pulse=["g_ae"],
         ),
         step(
             "Layer 5: Kubernetes authorization",
-            "Access policies become Kubernetes permissions, and one ClusterRole binding lets the bastion group read nodes. Workloads run as the service accounts calc, history, migrate and ingest, which mount no API token.",
+            "Access policies become Kubernetes permissions, one ClusterRole binding lets the bastion group read nodes, and the RBAC of gitops/rbac limits what Argo CD may write. Workloads run as the service accounts calc, history, migrate and ingest, which mount no API token.",
             pulse=["g_rbac", "g_sa"],
         ),
         step(
@@ -1063,7 +1062,7 @@ scene(
         ),
         step(
             "Layer 7: who owns each object",
-            "Helm owns the calculator release and, in kube-system, the load balancer controller and the Cluster Autoscaler. CloudFormation owns the EKS managed add-ons (vpc-cni, kube-proxy, coredns, Pod Identity agent, metrics-server) at pinned versions.",
+            "Argo CD owns the calculator and the load balancer controller (Applications calculator and platform); Helm, through CodeBuild, owns only the Cluster Autoscaler in kube-system. CloudFormation owns the EKS managed add-ons (vpc-cni, kube-proxy, coredns, Pod Identity agent, metrics-server) at pinned versions.",
             pulse=["g_helm", "g_addons"],
         ),
         step(
@@ -1146,9 +1145,9 @@ node(
     EL(506),
     "ops",
     "documents-light",
-    "Helm add-ons",
+    "Helm add-on",
     "kube-system",
-    "aws-load-balancer-controller (chart 3.6.0) and cluster-autoscaler (chart 9.59.0), chart archives checked by SHA-256 before install (scripts/helm_addons.sh), plus chart-addons/operator-rbac.yaml.",
+    "cluster-autoscaler (chart 9.59.0), archive checked by SHA-256 before install (scripts/helm_addons.sh): the only release the build still installs, until spec 003. The load balancer controller and chart-addons/operator-rbac.yaml are synced by Argo CD (Application platform).",
 )
 node(
     "p_adm",
@@ -1164,9 +1163,9 @@ node(
     NS(2),
     "ops",
     "documents-light",
-    "Helm release",
+    "Application",
     "calculator",
-    "The application release, upgraded with --atomic --wait so a failed rollout rolls back.",
+    "Argo CD Application calculator, synced from chart/ at the recorded commit; the build only registers the root Application and waits. No official icon: generic documents icon.",
 )
 edge("p_gha_oidc", "p_gha", "p_oidc", "event", "", fromSide="r", toSide="l")
 edge("p_oidc_cfn", "p_oidc", "p_cfn", "control", "change sets", fromSide="r", toSide="l", labelAt=0.5)
@@ -1191,17 +1190,17 @@ edge(
     "p_ae",
     "p_adm",
     "control",
-    "namespace, Job",
+    "namespaces, RBAC",
     fromSide="r",
     toSide="l",
     fromAt=0.2,
     toAt=0.2,
     labelAt=0.3,
 )
-edge("p_ae_helm", "p_ae", "p_helm", "control", "helm upgrade", fromSide="r", toSide="l", fromAt=0.8, labelAt=0.8)
+edge("p_ae_helm", "p_ae", "p_helm", "control", "root Application", fromSide="r", toSide="l", fromAt=0.8, labelAt=0.8)
 scene(
     "7. Governance: the pipeline",
-    "The only actor that changes the cluster by design. It holds no Kubernetes rights itself: it changes AWS through change sets and hands every Kubernetes change to CodeBuild.",
+    "The only actor that changes the cluster by design. It holds no Kubernetes rights itself: it changes AWS through change sets, hands its Kubernetes changes to CodeBuild, and leaves the calculator and the load balancer controller to Argo CD.",
     [
         step(
             "Only a workflow run deploys",
@@ -1221,7 +1220,7 @@ scene(
         ),
         step(
             "The role itself cannot reach Kubernetes",
-            "The GitHub role has no access entry and the endpoint is not reachable from the runners, so the pipeline starts the CodeBuild project for every Kubernetes change. Limit: whoever holds StartBuild can override the buildspec; the control is who holds it, recorded in CloudTrail.",
+            "The GitHub role has no access entry and the endpoint is not reachable from the runners, so the pipeline starts the CodeBuild project for its Kubernetes changes. Limit: whoever holds StartBuild can override the buildspec; the control is who holds it, recorded in CloudTrail.",
             flow=["p_oidc_cb"],
         ),
         step(
@@ -1231,17 +1230,17 @@ scene(
         ),
         step(
             "Layer 4: the access entry makes it admin",
-            "The CodeBuild role's access entry carries AmazonEKSClusterAdminPolicy for the whole cluster. It is the only principal that can create objects in kube-system or change RBAC.",
+            "The CodeBuild role's access entry carries AmazonEKSClusterAdminPolicy for the whole cluster: it is the only cluster administrator. The Argo CD capability gets narrower rights from the RBAC that register applies.",
             flow=["p_api_ae"],
         ),
         step(
-            "addons: Helm releases in kube-system",
-            "The addons command installs the load balancer controller and the Cluster Autoscaler from chart archives pinned by SHA-256 and applies the read-only role for the bastion group. An autoscaler of another minor version is skipped in dev, or stops prod, unless the owner accepted the skew.",
+            "addons: the Cluster Autoscaler",
+            "The addons command installs only the Cluster Autoscaler, from a chart archive pinned by SHA-256 (temporary until spec 003). An autoscaler of another minor version stops prod unless the owner accepted the skew.",
             flow=["p_ae_lbc"],
         ),
         step(
-            "deploy: namespace objects, then the release",
-            "The deploy command applies the namespace, the service accounts, the migration policy and Job, then upgrades the calculator release with --atomic. Objects applied before Helm carry ownership annotations so the release can adopt them.",
+            "register: hand over to Argo CD",
+            "The register command creates the namespaces with Pod Security labels, the RBAC of the Argo CD capability, the cluster Secret, the AppProjects and the root Application. Argo CD then syncs the calculator and the controller; the build only waits (status) and, at destroy, unregisters.",
             flow=["p_ae_adm", "p_ae_helm"],
         ),
         step(

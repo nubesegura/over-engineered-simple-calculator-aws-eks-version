@@ -1,0 +1,6 @@
+# Environment values: prod. No stack value and no account data here.
+envType: prod
+
+# Two replicas, as the add-ons path installs them today
+controller:
+  replicaCount: 2

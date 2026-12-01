@@ -30,9 +30,9 @@ from stacks import OTHER, RESOURCES, STEPS, UNITS
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 PAGE = REPO / "docs" / "architecture-scenarios.html"
-AS_OF = "2026-11-28"
+AS_OF = "2026-11-30"
 SOURCES = (
-    "templates/*.yaml and stacks.json, chart/, chart-addons/, scripts/helm_deploy.sh, scripts/helm_addons.sh, "
+    "templates/*.yaml and stacks.json, chart/, chart-addons/, gitops/, scripts/argocd_*.sh, scripts/helm_addons.sh, "
     "scripts/buildspec.yml, scripts/cfn_deploy.py, .github/workflows/deploy*.yml, src/backend, docs/architecture.md, "
     "docs/technical.md"
 )
@@ -80,6 +80,7 @@ ICON_BY_TYPE = {
     "AWS::EKS::Cluster": "eks",
     "AWS::EKS::Addon": "eks",
     "AWS::EKS::Nodegroup": "eks",
+    "AWS::EKS::Capability": "eks",
     "AWS::EKS::AccessEntry": "iam-permissions",
     "AWS::EKS::PodIdentityAssociation": "iam-temporary-security-credential",
     "AWS::RDS::DBInstance": "rds",
@@ -239,6 +240,8 @@ def build_stacks(
     edges: dict[str, Any] = {}
     for e in entries:
         u = e["unit"]
+        if UNITS[u]["pos"] is None:
+            continue  # built but not deployed: listed in the table only, not drawn in the Stacks scene
         badge = "DEV ONLY" if e.get("onlyIf") else ""
         stack = e["stack"].removesuffix("-dev") + "-<env>"
         col, line = UNITS[u]["pos"]
@@ -264,8 +267,9 @@ def build_stacks(
         late = [d for d in ds if units.index(d) > units.index(u)]
         if late:
             err.append(f"stack {u} imports from {late}, which are deployed after it")
+    drawn = [u for u in units if UNITS[u]["pos"] is not None]
     incoming: dict[str, int] = {}
-    for u in units:
+    for u in drawn:
         tn = nodes[f"s_{u}"]
         tcol, trow = tn["pos"]
         for k, d in enumerate(deps[u]):
@@ -297,7 +301,7 @@ def build_stacks(
     lit: list[str] = []
     covered: list[str] = []
     for st in STEPS:
-        group = units if st["units"] == "all" else st["units"]
+        group = drawn if st["units"] == "all" else st["units"]
         delta: dict[str, Any] = {"title": st["title"], "text": st["text"], "edges": dict.fromkeys(lit, "off")}
         mine = [f"s_{d}__{u}" for u in group for d in deps[u]] if st["units"] != "all" else []
         if mine:
@@ -309,7 +313,7 @@ def build_stacks(
         steps.append(delta)
         lit = mine
         covered += [u for u in group if st["units"] != "all"]
-    if sorted(covered) != sorted(units) or covered != [u for u in units if u in covered]:
+    if sorted(covered) != sorted(drawn) or covered != [u for u in drawn if u in covered]:
         err.append(f"stacks.py STEPS must walk every unit once, in deploy order: {covered}")
     scene = {
         "id": "stacks",
@@ -362,6 +366,7 @@ def build_stacks(
         order = list(dict.fromkeys(r["group"] for r in rows))
         rows.sort(key=lambda r: order.index(r["group"]))
         tool = ("SAM" if e["sam"] else "CFN") + (", DEV ONLY" if e.get("onlyIf") else "")
+        tool += f", {UNITS[u]['tool']}" if UNITS[u].get("tool") else ""
         table.append(
             {
                 "id": f"stk-{u}",
@@ -370,10 +375,10 @@ def build_stacks(
                 "icon": "cfn-stack",
                 "name": stack,
                 "desc": UNITS[u]["desc"],
-                "node": f"s_{u}",
                 "scene": "stacks",
                 "resources": rows,
             }
+            | ({"node": f"s_{u}"} if UNITS[u]["pos"] is not None else {})
         )
     return nodes, edges, scene, table
 

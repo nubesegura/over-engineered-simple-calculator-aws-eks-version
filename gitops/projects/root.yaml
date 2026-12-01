@@ -1,0 +1,21 @@
+# AppProject "root": the only place where the root Application (root-eks-<env>) lives. It reads this repository
+# and the configuration repository, writes only Application objects, and only into the namespace of Argo CD.
+# Rendered and applied at deploy time (see gitops/README.md); never applied from Git.
+# Placeholders: ${THIS_REPO_URL}, ${CONFIG_REPO_URL}, ${CLUSTER_NAME}.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: root
+  namespace: argocd
+spec:
+  description: Root application of the environment; renders the calculator and platform applications
+  sourceRepos:
+    - ${THIS_REPO_URL}
+    - ${CONFIG_REPO_URL}
+  destinations:
+    - name: ${CLUSTER_NAME}
+      namespace: argocd
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: argoproj.io
+      kind: Application
