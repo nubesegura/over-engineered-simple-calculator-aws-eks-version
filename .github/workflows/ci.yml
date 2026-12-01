@@ -74,6 +74,9 @@ jobs:
       - name: Deployment scripts and template tests
         run: python -m pytest scripts/tests -q
 
+      - name: Migrations contain only transactional SQL
+        run: python scripts/check_migrations_sql.py
+
       - name: NAT scheduler tests (coverage at least 85 percent)
         working-directory: src/scheduler
         run: python -m pytest -q
@@ -95,7 +98,9 @@ jobs:
         run: |
           ruff check --config src/scheduler/pyproject.toml src/scheduler scripts
           ruff format --config src/scheduler/pyproject.toml --check src/scheduler scripts
-          mypy --config-file src/scheduler/pyproject.toml scripts/cfn_deploy.py scripts/iac_owner_guard.py scripts/post_destroy_check.py scripts/run_deploy_build.py scripts/nat_window.py scripts/tests scripts/package_rotation.py scripts/diagrams/workflows/build.py
+          mypy --config-file src/scheduler/pyproject.toml scripts/cfn_deploy.py scripts/iac_owner_guard.py scripts/post_destroy_check.py scripts/run_deploy_build.py scripts/nat_window.py scripts/check_migrations_sql.py scripts/redaction.py scripts/release_record.py scripts/argocd_inputs.py scripts/tests scripts/package_rotation.py scripts/diagrams/workflows/build.py
+          # separate call: both generators are top-level modules named build
+          mypy --config-file src/scheduler/pyproject.toml scripts/diagrams/architecture/build.py
           (cd src/scheduler && mypy app.py)
 
   python-core:
@@ -226,6 +231,40 @@ jobs:
               "${extra[@]}"
           done
 
+      # Root chart of the Argo CD Applications: fictitious deploy-time values, same parameters as the render tests
+      # (gitops/tests/support.py root_args); the stack values never come from Git.
+      - name: Helm lint of the Argo CD root chart (dev and prod)
+        run: |
+          set -euo pipefail
+          for env in dev prod; do
+            extra=()
+            if [ "$env" = "prod" ]; then
+              extra+=(--set-string "stack.ingress.wafAclArn=arn:aws:wafv2:us-east-2:000000000000:regional/webacl/example/00000000-0000-0000-0000-000000000000")
+            fi
+            helm lint gitops/root \
+              -f "gitops/root/values-${env}.yaml" -f "gitops/tests/fixtures/config/eks/${env}/values.yaml" \
+              --set-string repoUrl=https://codeconnections.us-east-2.amazonaws.com/git-http/000000000000/us-east-2/example/this.git \
+              --set-string "clusterName=eksc-useast2-oecalc-${env}" \
+              --set-string vpcId=vpc-0123456789abcdef0 \
+              --set-string stack.image.repository=registry.example.invalid/calc/app \
+              --set-string stack.app.alertsTopicArn=arn:aws:sns:us-east-2:000000000000:example-alerts \
+              --set-string stack.app.appSecretArn=arn:aws:secretsmanager:us-east-2:000000000000:secret:example-app \
+              --set-string stack.app.masterSecretArn=arn:aws:secretsmanager:us-east-2:000000000000:secret:example-master \
+              --set-string stack.cursor.secretArn=arn:aws:secretsmanager:us-east-2:000000000000:secret:example-cursor \
+              --set-string stack.app.dbHost=proxy.example.invalid \
+              --set-string stack.app.dbInstanceHost=instance.example.invalid \
+              --set-string stack.app.dbName=calculator \
+              --set-string "stack.app.allowedOrigin=https://${env}.example.invalid" \
+              --set-string stack.ingress.certificateArn=arn:aws:acm:us-east-2:000000000000:certificate/example \
+              --set-string stack.ingress.securityGroupId=sg-0123456789abcdef0 \
+              --set-string stack.auth.userPoolId=us-east-2_ExamplePool \
+              --set-string stack.auth.appClientId=exampleclientid123 \
+              --set-string stack.ingest.queueUrl=https://sqs.us-east-2.amazonaws.com/000000000000/example-ingest \
+              --set-string stack.ingest.bucketName=example-ingest-bucket \
+              --set-string stack.ingress.accessLogs.bucket=example-alb-logs \
+              "${extra[@]}"
+          done
+
       - name: Chart tests (helm on PATH, none skipped)
         run: |
           set -o pipefail
@@ -235,11 +274,26 @@ jobs:
             exit 1
           fi
 
+      - name: Argo CD definition tests (helm on PATH, none skipped)
+        run: |
+          set -o pipefail
+          python -m pytest gitops/tests -q -rs | tee "$RUNNER_TEMP/gitops-tests.txt"
+          if grep -qi "skipped" "$RUNNER_TEMP/gitops-tests.txt"; then
+            echo "::error::Argo CD definition tests were skipped: helm is not working on the runner"
+            exit 1
+          fi
+
       - name: Ruff and mypy on the chart tests
         run: |
           ruff check --config src/scheduler/pyproject.toml chart/tests
           ruff format --config src/scheduler/pyproject.toml --check chart/tests
           mypy --config-file src/scheduler/pyproject.toml chart/tests
+
+      - name: Ruff and mypy on the Argo CD definition tests
+        run: |
+          ruff check --config src/scheduler/pyproject.toml gitops/tests
+          ruff format --config src/scheduler/pyproject.toml --check gitops/tests
+          mypy --config-file src/scheduler/pyproject.toml gitops/tests
 
   image:
     name: Image (build, non-root, dispatcher, health)

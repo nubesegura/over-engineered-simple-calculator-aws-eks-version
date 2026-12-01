@@ -14,6 +14,7 @@
       {"unit": "deploy", "stack": "stk-useast2-oecalc-eks-deploy-dev", "template": "templates/deploy.yaml", "sam": false, "allowRemoval": ["AWS::Events::Rule", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy"]},
       {"unit": "bastion", "stack": "stk-useast2-oecalc-eks-bastion-dev", "template": "templates/bastion.yaml", "sam": false, "allowReplacement": ["AWS::EC2::Instance"], "onlyIf": {"parameter": "EnableBastion", "equals": "true"}},
       {"unit": "storage", "stack": "stk-useast2-oecalc-eks-storage-dev", "template": "templates/storage.yaml", "sam": false},
+      {"unit": "argocd", "stack": "stk-useast2-oecalc-eks-argocd-dev", "template": "templates/argocd.yaml", "sam": false},
       {"unit": "alarms", "stack": "stk-useast2-oecalc-eks-alarms-dev", "template": "templates/alarms.yaml", "sam": false}
     ],
     "prod": [
@@ -27,6 +28,7 @@
       {"unit": "deploy", "stack": "stk-useast2-oecalc-eks-deploy-prod", "template": "templates/deploy.yaml", "sam": false, "allowRemoval": ["AWS::Events::Rule", "AWS::SQS::Queue", "AWS::SQS::QueuePolicy"]},
       {"unit": "bastion", "stack": "stk-useast2-oecalc-eks-bastion-prod", "template": "templates/bastion.yaml", "sam": false, "allowReplacement": ["AWS::EC2::Instance"], "onlyIf": {"parameter": "EnableBastion", "equals": "true"}},
       {"unit": "storage", "stack": "stk-useast2-oecalc-eks-storage-prod", "template": "templates/storage.yaml", "sam": false},
+      {"unit": "argocd", "stack": "stk-useast2-oecalc-eks-argocd-prod", "template": "templates/argocd.yaml", "sam": false},
       {"unit": "alarms", "stack": "stk-useast2-oecalc-eks-alarms-prod", "template": "templates/alarms.yaml", "sam": false}
     ]
   }

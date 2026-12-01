@@ -641,6 +641,20 @@ def test_params_command_hides_the_email(repo: Path, capsys: pytest.CaptureFixtur
     assert "owner@example.invalid" not in out
 
 
+def test_params_command_prints_through_the_redaction_filter(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        deploy,
+        "stack_parameters",
+        lambda *_: [{"ParameterKey": "RoleArn", "ParameterValue": "arn:aws:iam::123456789012:role/x"}],
+    )
+    assert deploy.main(["params", "--env", "dev", "--unit", "security"]) == 0
+    out = capsys.readouterr().out
+    assert "123456789012" not in out
+    assert "RoleArn=arn:aws:iam::<account>:role/<name>" in out
+
+
 def test_unknown_unit_and_output_command(repo: Path, cli: FakeCli, capsys: pytest.CaptureFixture[str]) -> None:
     assert deploy.main(["output", "--env", "dev", "--unit", "nope", "--key", "K"]) == 1
     world = World(cli, {"stk-useast2-oecalc-eks-security-dev": "CREATE_COMPLETE"})
@@ -748,7 +762,7 @@ def test_destroy_deletes_in_reverse_order_and_removes_the_nat_first(
     assert cli.called("s3api delete-objects")
     assert cli.called("ecr batch-delete-image")
     assert world.statuses == {}
-    assert "nothing to uninstall, the NAT gateway is not touched" in capsys.readouterr().out
+    assert "nothing to unregister, the NAT gateway is not touched" in capsys.readouterr().out
 
 
 def test_destroy_skips_emptying_repositories_with_empty_on_delete(repo: Path, cli: FakeCli) -> None:
@@ -844,7 +858,7 @@ def test_step_summary_redacts_account_ids(tmp_path: Path, monkeypatch: pytest.Mo
     deploy.write_step_summary(["key arn:aws:kms:us-east-2:123456789012:key/abc", "bucket bckt-x-123456789012-dev"])
     text = target.read_text(encoding="utf-8")
     assert "123456789012" not in text
-    assert "arn:aws:kms:us-east-2:***:key/abc" in text
+    assert "arn:aws:kms:us-east-2:<account>:key/<name>" in text
 
 
 PROXY_LOG_GROUP = "/aws/rds/proxy/rdsp-useast2-oecalc-eks-dev"
@@ -1006,3 +1020,159 @@ def test_dry_run_refuses_a_rolled_back_stack_without_deleting_it(repo: Path, cli
     World(cli, {"stk-useast2-oecalc-eks-security-prod": "ROLLBACK_COMPLETE"})
     assert deploy.main(["deploy", "--env", "prod", "--dry-run"]) == 1
     assert not cli.called("cloudformation delete-stack")
+
+
+def test_deploy_summary_printed_to_the_log_is_redacted(capsys: pytest.CaptureFixture[str]) -> None:
+    deploy.print_redacted(["- role arn:aws:iam::123456789012:role/example"])
+    out = capsys.readouterr().out
+    assert "123456789012" not in out
+    assert "role arn:aws:iam::<account>:role/<name>" in out
+
+
+# --------------------------------------------------------------------------- Argo CD capability (spec 002, I5.4)
+ROLE = "iamr-useast2-oecalc-eks-argocd-dev"
+LEFTOVER = f"arn:aws:iam::123456789012:role/{ROLE}"
+OTHER = "arn:aws:iam::123456789012:role/iamr-useast2-oecalc-eks-node-dev"
+
+
+def with_argocd(repo: Path) -> None:
+    """Add the cluster and argocd units to the small repository."""
+    stacks = json.loads((repo / "templates" / "stacks.json").read_text(encoding="utf-8"))
+    for env, entries in stacks["environments"].items():
+        for unit in ("cluster", "argocd"):
+            (repo / "templates" / f"{unit}.yaml").write_text(SCHEDULER_TEMPLATE, encoding="utf-8")
+            entries.append(
+                {
+                    "unit": unit,
+                    "stack": f"stk-useast2-oecalc-eks-{unit}-{env}",
+                    "template": f"templates/{unit}.yaml",
+                    "sam": False,
+                }
+            )
+    (repo / "templates" / "stacks.json").write_text(json.dumps(stacks), encoding="utf-8")
+
+
+def access_world(cli: FakeCli, *, entries: list[str], cluster: bool = True) -> World:
+    world = World(cli, {"stk-useast2-oecalc-eks-cluster-dev": "CREATE_COMPLETE"} if cluster else {})
+    world.outputs["stk-useast2-oecalc-eks-cluster-dev"] = {"ClusterName": "eksc-test"}
+    state = list(entries)
+    cli.on("eks list-access-entries", lambda _a: {"accessEntries": list(state)})
+
+    def delete(args: list[str]) -> Reply:
+        principal = args[args.index("--principal-arn") + 1]
+        if principal not in state:
+            return Reply(returncode=254, stderr="ResourceNotFoundException")
+        state.remove(principal)
+        return Reply()
+
+    cli.on("eks delete-access-entry", delete)
+    return world
+
+
+def test_replacing_the_capability_stops_with_the_procedure(
+    repo: Path, cli: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_argocd(repo)
+    world = access_world(cli, entries=[])
+    world.statuses["stk-useast2-oecalc-eks-argocd-dev"] = "CREATE_COMPLETE"
+    world.change_set = {
+        "Status": "CREATE_COMPLETE",
+        "Changes": [change("Modify", "AWS::EKS::Capability", "True")],
+    }
+    with pytest.raises(deploy.DeployError, match="guard refused"):
+        deploy.deploy_stack("dev", deploy.find_entry("dev", "argocd"), "1", "1", frozenset())
+    out = capsys.readouterr().out
+    assert "Replace (True) AWS::EKS::Capability" in out
+    assert "owner approves" in out and "delete the argocd stack" in out and "design 8.7" in out
+    assert not cli.called("cloudformation execute-change-set")
+
+
+def test_another_replacement_does_not_print_the_capability_procedure(
+    repo: Path, cli: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    world = World(cli)
+    world.change_set = {"Status": "CREATE_COMPLETE", "Changes": [change("Modify", "AWS::SQS::Queue", "True")]}
+    with pytest.raises(deploy.DeployError):
+        deploy.deploy_stack("dev", deploy.find_entry("dev", "security"), "1", "1", frozenset())
+    assert "delete the argocd stack" not in capsys.readouterr().out
+
+
+def test_a_leftover_access_entry_is_deleted_once_and_a_second_run_does_nothing(
+    repo: Path, cli: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_argocd(repo)
+    access_world(cli, entries=[OTHER, LEFTOVER])
+    deploy.deploy_stack("dev", deploy.find_entry("dev", "argocd"), "1", "1", frozenset())
+    deletes = cli.called("eks delete-access-entry")
+    assert len(deletes) == 1 and deletes[0][deletes[0].index("--principal-arn") + 1] == LEFTOVER
+    out = capsys.readouterr().out
+    assert "Removed 1 leftover access entry" in out and "123456789012" not in out
+    remove = deploy.remove_leftover_access_entry
+    remove("dev")  # second run: the entry is gone
+    assert len(cli.called("eks delete-access-entry")) == 1
+    assert "No leftover access entry" in capsys.readouterr().out
+
+
+def test_the_preflight_runs_only_when_the_argocd_stack_is_created_and_not_in_a_dry_run(
+    repo: Path, cli: FakeCli
+) -> None:
+    with_argocd(repo)
+    world = access_world(cli, entries=[LEFTOVER])
+    deploy.deploy_stack("dev", deploy.find_entry("dev", "argocd"), "1", "1", frozenset(), dry_run=True)
+    assert not cli.called("eks list-access-entries")
+    world.statuses["stk-useast2-oecalc-eks-argocd-dev"] = "CREATE_COMPLETE"
+    deploy.deploy_stack("dev", deploy.find_entry("dev", "argocd"), "2", "1", frozenset())  # an update
+    assert not cli.called("eks list-access-entries")
+    deploy.deploy_stack("dev", deploy.find_entry("dev", "security"), "3", "1", frozenset())
+    assert not cli.called("eks list-access-entries")
+
+
+def test_a_missing_cluster_or_entry_does_not_fail(repo: Path, cli: FakeCli, capsys: pytest.CaptureFixture[str]) -> None:
+    with_argocd(repo)
+    access_world(cli, entries=[], cluster=False)
+    deploy.remove_leftover_access_entry("dev")
+    assert not cli.called("eks list-access-entries")
+    access_world(cli, entries=[LEFTOVER])
+    cli.on("eks list-access-entries", Reply(returncode=254, stderr="ResourceNotFoundException"))
+    deploy.remove_leftover_access_entry("dev")
+    assert not cli.called("eks delete-access-entry")
+    assert "does not exist" in capsys.readouterr().out
+
+
+def test_an_access_denied_listing_stops_the_run_with_the_redacted_message(repo: Path, cli: FakeCli) -> None:
+    with_argocd(repo)
+    access_world(cli, entries=[LEFTOVER])
+    cli.on("eks list-access-entries", Reply(returncode=254, stderr=f"AccessDeniedException for {LEFTOVER}"))
+    with pytest.raises(deploy.DeployError, match="cannot list the access entries") as error:
+        deploy.remove_leftover_access_entry("dev")
+    assert "123456789012" not in str(error.value)
+
+
+def test_an_empty_cluster_name_makes_no_cli_call(repo: Path, cli: FakeCli) -> None:
+    with_argocd(repo)
+    world = access_world(cli, entries=[LEFTOVER])
+    world.outputs["stk-useast2-oecalc-eks-cluster-dev"] = {}
+    deploy.remove_leftover_access_entry("dev")
+    assert not cli.called("eks list-access-entries")
+
+
+def test_a_malformed_listing_stops_the_run(repo: Path, cli: FakeCli) -> None:
+    with_argocd(repo)
+    access_world(cli, entries=[])
+    cli.on("eks list-access-entries", Reply("not json"))
+    with pytest.raises(deploy.DeployError, match="not valid JSON"):
+        deploy.remove_leftover_access_entry("dev")
+
+
+def test_the_role_name_of_the_preflight_is_the_one_of_the_template() -> None:
+    template = (REPO / "templates" / "argocd.yaml").read_text(encoding="utf-8")
+    assert 'RoleName: !Sub "iamr-${RegionCode}-${Context}-eks-argocd-${EnvType}"' in template
+    assert ROLE == "iamr-useast2-oecalc-eks-argocd-dev"
+
+
+def test_an_entry_that_cannot_be_deleted_stops_the_run(repo: Path, cli: FakeCli) -> None:
+    with_argocd(repo)
+    access_world(cli, entries=[LEFTOVER])
+    cli.on("eks delete-access-entry", Reply(returncode=254, stderr="AccessDeniedException"))
+    with pytest.raises(deploy.DeployError, match="cannot remove the leftover access entry"):
+        deploy.remove_leftover_access_entry("dev")

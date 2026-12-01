@@ -7,7 +7,7 @@ created from a Kubernetes Ingress; the history lives in Amazon RDS for PostgreSQ
 files dropped in an S3 bucket. The web page does not change: traffic reaches this backend when its weight is set in the
 shared Route 53 edge (`over-engineered-simple-calculator-shared-resources`).
 
-Infrastructure is AWS SAM / CloudFormation (`templates/`, `parameters/{dev,prod}.json`); workloads are a Helm chart
+Infrastructure is AWS SAM / CloudFormation (`templates/`, `parameters/{dev,prod}.json`); workloads are a Helm chart deployed by Argo CD
 (`chart/`) installed by a CodeBuild project inside the VPC, because the cluster endpoint is private. `dev` is deployed
 and meant to be destroyed when the study is over; `prod` is designed to the same templates and chart, checked offline and
 not deployed.

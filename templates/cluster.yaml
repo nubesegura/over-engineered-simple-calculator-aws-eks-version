@@ -589,7 +589,10 @@ Resources:
     Type: AWS::EKS::PodIdentityAssociation
     Properties:
       ClusterName: !Ref Cluster
-      Namespace: kube-system
+      # Spec 002 (design D2 = C): the controller lives in its own namespace so that Argo CD never needs write access
+      # to kube-system. Namespace is create-only: on an existing cluster this replaces the association (clean start,
+      # run Destroy DEV first; no live migration).
+      Namespace: aws-load-balancer-controller
       ServiceAccount: aws-load-balancer-controller
       RoleArn: !GetAtt LbcRole.Arn
 

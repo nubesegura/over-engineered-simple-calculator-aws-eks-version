@@ -1,0 +1,977 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scenario animation</title>
+<!--
+  Scenario animation template. Self-contained: open the file in a browser, no build, no network.
+  Everything you edit lives in the DATA section of the script (see HOW TO EDIT there).
+  Controls: Space play/pause, Left/Right previous/next step, 1-9 and 0 scene (0 = scene 10), Escape closes the detail panel.
+  Deep link: #scene=2&step=3 (optional &theme=dark or &theme=light).
+-->
+<style>
+  :root {
+    /* THEME SWITCH. --L is live in light, --D in dark. Leave these three rules alone. */
+    --L:initial; --D: ; color-scheme:light;
+    /* TOKENS: the only palette. Each token is written once: light value first, dark value second. */
+    --bg:var(--L,#f6f7f9) var(--D,#0f141b);          --panel:var(--L,#ffffff) var(--D,#171e28);
+    --ink:var(--L,#1b2430) var(--D,#e6ebf2);         --muted:var(--L,#5b6675) var(--D,#9aa6b6);
+    --line:var(--L,#c9d0da) var(--D,#3a4658);        --zone:var(--L,#eef1f5) var(--D,#141b25);
+    --zone-line:var(--L,#d3d9e2) var(--D,#2a3547);   --on-accent:var(--L,#ffffff) var(--D,#0c1118);
+    --blue:var(--L,#2563eb) var(--D,#60a5fa);        --blue-bg:var(--L,#e8f0fe) var(--D,#16263f);
+    --green:var(--L,#15803d) var(--D,#4ade80);       --green-bg:var(--L,#e7f6ec) var(--D,#112a1b);
+    --purple:var(--L,#7e22ce) var(--D,#c084fc);      --purple-bg:var(--L,#f3e8ff) var(--D,#26163a);
+    --pink:var(--L,#be185d) var(--D,#f472b6);        --pink-bg:var(--L,#fce7f3) var(--D,#3a1428);
+    --amber:var(--L,#b45309) var(--D,#fbbf24);       --amber-bg:var(--L,#fef3c7) var(--D,#3a2a0a);
+    --red:var(--L,#dc2626) var(--D,#f87171);         --red-bg:var(--L,#fee2e2) var(--D,#3b1515);
+    --ctl:var(--L,#ea580c) var(--D,#fb923c);         --idle:var(--L,#64748b) var(--D,#7c8aa0);
+  }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --L: ; --D:initial; color-scheme:dark; } }
+  :root[data-theme="dark"] { --L: ; --D:initial; color-scheme:dark; }
+
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  .vh { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  .wrap { max-width:1240px; margin:0 auto; padding:16px; }
+  .head { display:flex; gap:12px; align-items:flex-start; justify-content:space-between; }
+  h1 { font-size:19px; margin:0 0 2px; }
+  .sub { color:var(--muted); margin:0; font-size:13.5px; max-width:95ch; }
+  .asof { color:var(--muted); margin:2px 0 12px; font-size:12.5px; }
+  .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+  .tab, .btn, select { border:1px solid var(--line); background:var(--panel); color:var(--ink); padding:7px 12px; border-radius:8px; cursor:pointer; font:inherit; font-size:14px; }
+  .tab[aria-selected="true"] { border-color:var(--blue); background:var(--blue-bg); color:var(--blue); font-weight:600; }
+  .btn:hover, .tab:hover { border-color:var(--blue); }
+  .btn[aria-pressed="true"] { background:var(--blue); border-color:var(--blue); color:var(--on-accent); }
+  :focus-visible { outline:3px solid var(--blue); outline-offset:2px; }
+  .scene-desc { color:var(--muted); font-size:13.5px; margin:0 0 8px; }
+  .stage { position:relative; background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:8px; }
+  .scroll { overflow-x:auto; }
+  svg#svg { width:100%; min-width:760px; height:auto; display:block; }
+  svg.boot * { transition:none !important; }   /* no fade-in from unstyled shapes on first paint */
+  .info { display:grid; gap:10px; margin-top:10px; grid-template-columns:minmax(0,1fr); }
+  .info.two { grid-template-columns:minmax(0,1fr) minmax(240px,480px); }
+  @media (max-width:760px) { .info.two { grid-template-columns:minmax(0,1fr); } }
+  .caption, .detail { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:12px 16px; min-height:96px; }
+  .caption h2, .detail h2 { margin:0 0 4px; font-size:16px; }
+  .caption p, .detail p { margin:0; color:var(--muted); }
+  .caption .count { font-size:12px; text-transform:uppercase; letter-spacing:.05em; }
+  .detail { position:relative; border-left:5px solid var(--blue); }
+  .detail .btn { position:absolute; top:8px; right:8px; padding:2px 8px; font-size:12px; }
+  .detail h2 { padding-right:60px; }
+  .detail .state { font-size:12.5px; margin-bottom:4px; }
+  #d-text { white-space:pre-line; }
+  .bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-top:10px; }
+  .dots { display:flex; gap:6px; flex:1 1 220px; min-width:0; }
+  .dot { flex:1; max-width:46px; height:18px; padding:6px 0; border:0; background:none; cursor:pointer; border-radius:4px; }
+  .dot::before { content:""; display:block; height:6px; border-radius:3px; background:var(--line); }
+  .dot.done::before { background:var(--blue); opacity:.5; } .dot.cur::before { background:var(--blue); }
+  .legend { display:flex; gap:16px; flex-wrap:wrap; margin-top:10px; font-size:12.5px; color:var(--muted); }
+  .legend span { display:inline-flex; align-items:center; gap:6px; }
+  .tip { position:absolute; z-index:5; max-width:360px; white-space:pre-line; background:var(--ink); color:var(--bg); border-radius:8px; padding:8px 10px; font-size:12.5px; pointer-events:none; box-shadow:0 4px 16px rgba(0,0,0,.3); }
+  .tip b { display:block; }
+
+  /* svg */
+  .zone { fill:var(--zone); stroke:var(--zone-line); }
+  .zone.inner { fill:none; stroke-dasharray:5 4; }
+  .zone-label { fill:var(--muted); font-size:12px; font-weight:600; letter-spacing:.3px; }
+  .tile { fill:#fff; stroke:var(--line); }
+  .node { cursor:pointer; outline:none; }
+  .node .box { stroke-width:1.5; transition:opacity .4s, stroke .4s, fill .4s; }
+  .node:focus-visible .box, .node.pinned .box { stroke-width:3.5; }
+  .node text { pointer-events:none; }
+  .node .t { font-size:13px; font-weight:600; fill:var(--ink); }
+  .node .s { font-size:11px; fill:var(--muted); }
+  .node.k-compute .box { fill:var(--blue-bg); stroke:var(--blue); }
+  .node.k-data .box { fill:var(--green-bg); stroke:var(--green); }
+  .node.k-edge .box { fill:var(--purple-bg); stroke:var(--purple); }
+  .node.k-auth .box { fill:var(--pink-bg); stroke:var(--pink); }
+  .node.k-ops .box { fill:var(--amber-bg); stroke:var(--amber); }
+  .node.k-client .box { fill:var(--panel); stroke:var(--ink); }
+  .node.standby { opacity:.45; }
+  .node.down .box, .node.fenced .box { fill:var(--red-bg); stroke:var(--red); stroke-dasharray:6 4; }
+  .node.down .t, .node.down .s, .node.down .ico { opacity:.55; }
+  .node.hidden { opacity:0; pointer-events:none; visibility:hidden; }
+  .zone-g.hidden { display:none; }
+  .badge text { font-size:10.5px; font-weight:700; fill:var(--on-accent); }
+  .badge.ok rect { fill:var(--green); } .badge.idle rect { fill:var(--idle); } .badge.warn rect { fill:var(--amber); }
+  .badge.bad rect { fill:var(--red); } .badge.info rect { fill:var(--blue); }
+
+  /* Line semantics (shared with the draw.io diagrams): kind sets the colour, style sets the dash. */
+  .k-call { --ec:var(--blue); } .k-event { --ec:var(--purple); } .k-data { --ec:var(--muted); }
+  .k-control { --ec:var(--ctl); } .k-alert { --ec:var(--red); }
+  .edge { opacity:.8; transition:opacity .3s; }
+  .edge path, .edge line { fill:none; stroke:var(--ec); stroke-width:2.5; stroke-linejoin:round; transition:stroke .3s; }
+  .edge polygon { fill:var(--ec); transition:fill .3s; }
+  .edge.s-dashed path, .edge.s-dashed line { stroke-dasharray:7 5; }
+  .edge.s-dotted path, .edge.s-dotted line { stroke-dasharray:1 6; stroke-linecap:round; }
+  .edge.idle { --ec:var(--line); }
+  .edge.off { opacity:0; }
+  .edge.lit { opacity:1; } .edge.lit path { stroke-width:4; }
+  .edge-label { font-size:11px; fill:var(--muted); paint-order:stroke; stroke:var(--panel); stroke-width:4px; stroke-linejoin:round; }
+  .packet { fill:var(--ec); stroke:var(--panel); stroke-width:2; }
+  .cross { stroke:var(--red); stroke-width:5; stroke-linecap:round; }
+  .ring { fill:none; stroke-width:3; transform-box:fill-box; transform-origin:center; }
+  .zone-ring { fill:none; stroke:var(--blue); stroke-width:3; stroke-dasharray:8 5; }
+  .pulse-ring { stroke:var(--blue); opacity:0; animation:ring 1.4s ease-out 2; }
+  .alarm-ring { stroke:var(--red); animation:alarm 1s ease-in-out infinite; }
+  @keyframes ring { 0% { opacity:.9; transform:scale(1); } 100% { opacity:0; transform:scale(1.08); } }
+  @keyframes alarm { 50% { opacity:.2; } }
+
+  /* Stacks and resources catalog (optional STACKS in DATA) */
+  .catalog { margin-top:22px; }
+  .cat-head { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-bottom:6px; }
+  .cat-head h2 { margin:0; font-size:19px; }
+  .cat-tools { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .cat-tools input { border:1px solid var(--line); background:var(--panel); color:var(--ink); border-radius:8px; padding:6px 10px; font:inherit; font-size:13px; width:240px; }
+  .seg { display:inline-flex; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .seg button { border:0; border-right:1px solid var(--line); background:var(--panel); color:var(--ink); padding:5px 11px; font:inherit; font-size:13px; cursor:pointer; }
+  .seg button:last-child { border-right:0; }
+  .seg button[aria-pressed="true"] { background:var(--ink); color:var(--bg); }
+  .stk { background:var(--panel); border:1px solid var(--line); border-left:6px solid var(--blue); border-radius:10px; padding:14px; margin-top:12px; }
+  .stk[hidden] { display:none; }
+  .stk-head { display:flex; gap:12px; align-items:flex-start; margin-bottom:10px; }
+  .stk-head h3 { margin:0; font-size:16px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .stk-head p { margin:3px 0 0; color:var(--muted); font-size:13px; }
+  .stk-head .grow { flex:1; min-width:0; }
+  .pill { font-size:11px; font-weight:700; letter-spacing:.04em; border-radius:999px; padding:2px 8px; background:var(--zone); color:var(--ink); border:1px solid var(--line); }
+  .cat-ico { width:30px; height:30px; flex:none; background:#fff; border-radius:6px; padding:2px; display:block; }
+  .stk-head .cat-ico { width:40px; height:40px; }
+  .tw { overflow-x:auto; }
+  .catalog table { border-collapse:collapse; width:100%; min-width:760px; table-layout:fixed; font-size:13px; }
+  .catalog th, .catalog td { border-bottom:1px solid var(--line); padding:6px 8px; text-align:left; vertical-align:middle; }
+  .catalog th { font-size:11.5px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); font-weight:600; }
+  .catalog td.grp { background:var(--zone); color:var(--muted); font-size:11.5px; font-weight:700; text-transform:uppercase; letter-spacing:.05em; padding:4px 8px; }
+  .catalog code { font:12px ui-monospace,Consolas,monospace; overflow-wrap:anywhere; }
+  .catalog .type { color:var(--muted); }
+  .catalog tr.hit td { background:color-mix(in srgb, var(--blue) 14%, transparent); }
+  .catalog tr[hidden] { display:none; }
+  .catalog .gen { color:var(--muted); font-style:italic; }
+  .catalog .go { font-size:12px; padding:3px 9px; white-space:nowrap; }
+  #back-cat[hidden] { display:none; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { transition:none !important; }
+    .pulse-ring, .alarm-ring { animation:none; opacity:.9; }
+  }
+  @media print {
+    .tabs, .bar, .tip, .packet, #theme, .detail .btn { display:none !important; }
+    .scroll { overflow:visible; } svg#svg { min-width:0; }
+    .wrap { max-width:none; padding:0; }
+    .pulse-ring, .alarm-ring { animation:none; opacity:.9; }
+    .stage, .caption, .detail { break-inside:avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="head">
+    <div><h1 id="title"></h1><p class="sub" id="subtitle"></p><p class="asof" id="asof"></p></div>
+    <div><button class="btn" id="cat-link" type="button" hidden>Stacks and resources</button>
+      <button class="btn" id="theme" type="button">Dark theme</button></div>
+  </div>
+  <div class="tabs" role="tablist" aria-label="Scenes" id="tabs"></div>
+  <p class="scene-desc" id="scene-desc"></p>
+  <div class="stage" id="stage" role="tabpanel">
+    <div class="scroll"><svg id="svg" class="boot" role="group" aria-label="Architecture diagram. Each box is focusable and has a description."></svg></div>
+    <div class="tip" id="tip" role="tooltip" hidden></div>
+  </div>
+  <div class="info" id="info">
+    <div class="caption" aria-live="polite"><p class="count" id="cap-count"></p><h2 id="cap-title"></h2><p id="cap-text"></p></div>
+    <aside class="detail" id="detail" aria-label="Pinned component details" hidden>
+      <button class="btn" id="detail-close" type="button">Close</button>
+      <h2 id="d-title"></h2><p class="state" id="d-state"></p><p id="d-text"></p>
+    </aside>
+  </div>
+  <div class="bar">
+    <button class="btn" id="prev" type="button" title="Previous step (Left arrow)">&#9664; Prev</button>
+    <button class="btn" id="play" type="button" aria-pressed="false" title="Play or pause (Space)">Play</button>
+    <button class="btn" id="next" type="button" title="Next step (Right arrow)">Next &#9654;</button>
+    <div class="dots" id="dots" role="group" aria-label="Steps"></div>
+    <button class="btn" id="back-cat" type="button" hidden>Back to the resource table</button>
+    <label>Speed <select id="speed"><option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option></select></label>
+  </div>
+  <div class="legend" id="legend" aria-label="Legend"></div>
+  <section class="catalog" id="catalog" aria-labelledby="cat-title" hidden>
+    <div class="cat-head">
+      <h2 id="cat-title">Stacks and resources</h2>
+      <div class="cat-tools">
+        <span class="seg" id="cat-env" role="group" aria-label="Environment"></span>
+        <input type="search" id="cat-q" placeholder="Filter: name, type or purpose" aria-label="Filter resources">
+      </div>
+    </div>
+    <p class="sub" id="cat-desc"></p>
+    <div id="cat-list"></div>
+  </section>
+</div>
+
+<script>
+/* =====================================================================================================
+   DATA: edit here
+
+   HOW TO EDIT
+   1. META    title, subtitle, "as of" date and source, canvas size, default node size.
+   2. ICONS   {key: data URI}. Replace the grey placeholders with the output of
+              `python scripts/icons.py embed <key>=<icon file> ...` (official vendor icons, embedded so the file works offline).
+   3. ZONES   background boxes: accounts, Regions, VPCs. A zone with `cols` is a grid for its nodes.
+   4. NODES   boxes. Place each one with `zone` + `col`/`row` (grid) OR with absolute `x`,`y`.
+              kind = colour: client | edge | compute | data | auth | ops. `detail` is the hover / pinned text.
+   5. EDGES   connections between node sides. The path is computed, so moving a node never needs path edits.
+              kind = meaning: call (solid) | event (dashed) | data (dotted) | control (orange dashed) | alert (red).
+   6. STATES  named starting points. A scene starts from one and applies its step deltas in order.
+   7. SCENES  the story. One idea per step, at most 9 steps per scene, at most ~14 nodes visible.
+   Then run `node scripts/html_check.js <this file>` and look at a headless screenshot.
+
+   Step fields (all optional except title and text):
+     nodes  {id:{mode,badge,bk,sub}}  mode: normal | standby | down | fenced | hidden.  bk: ok | idle | warn | bad | info
+     edges  {id:state}                state: off | idle | on | solid | dashed | dotted
+     labels {id:'new edge label'}
+     flow   ['edge', '~edge', '!edge', ['a','b']]   forward, reverse, blocked (red cross), in parallel
+     pulse  [node ids]  ring that draws the eye      alarm [node ids]  blinking red ring
+     hold   milliseconds to wait before auto-advance (default 1800)
+   ===================================================================================================== */
+
+const META = {
+  title: 'Orders: normal request, Region outage and failover',
+  subtitle: 'Fictional two-Region "orders" workload, active in Region A with a passive copy in Region B.',
+  asOf: '2026-01-15',
+  source: 'docs/architecture.md and the failover runbook',
+  envs:['dev','prod'],   // environments offered in the resource table (replaces <env>)
+  size: [1200, 550],      // SVG canvas: width, height
+  node: [180, 64],        // default node width, height
+};
+
+// Placeholder icons (grey square with a letter). Replace with `python scripts/icons.py embed ...` output.
+const PH = (letter) => "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='6' fill='%23767e8a'/%3E%3Ctext x='24' y='34' font-family='sans-serif' font-size='28' font-weight='700' text-anchor='middle' fill='%23fff'%3E" + letter + "%3C/text%3E%3C/svg%3E";
+const ICONS = {
+  user:    PH('U'),
+  net:     PH('N'),
+  compute: PH('C'),
+  data:    PH('D'),
+};
+
+// Legend text per edge kind. Only the kinds used in EDGES are shown.
+const KINDS = {
+  call:    'synchronous call',
+  event:   'event or trust',
+  data:    'replication / data',
+  control: 'control plane',
+  alert:   'alert',
+};
+
+// x, y, w, h in SVG units. Grid zones: cols (+ optional cell:[w,h], pad:[x,y]). inner:true = dashed outline (VPC, subnet).
+const ZONES = [
+  { id:'global', x:215, y:20,  w:200, h:510, label:'Global services', cols:1, cell:[150, 300], pad:[25, 60] },
+  { id:'ra',     x:450, y:20,  w:730, h:210, label:'Region A (primary)', cols:3, pad:[20, 60] },
+  { id:'rb',     x:450, y:320, w:730, h:210, label:'Region B (standby)', cols:3, pad:[20, 60] },
+];
+
+const NODES = {
+  client: { x:25, y:80,  w:150, kind:'client', icon:'user', title:'Customer', sub:'web and mobile', badge:'ONLINE', bk:'ok',
+            detail:'Places and reads orders. Uses one public name and never needs to know which Region answers.' },
+  ops:    { x:25, y:380, w:150, kind:'ops', icon:'user', title:'Operator', sub:'on-call runbook', badge:'IDLE', bk:'idle',
+            detail:'Person on call. Decides the failover and starts the runbook; nothing fails over by itself in this design.' },
+  router: { zone:'global', col:0, row:0, w:150, kind:'edge', icon:'net', title:'Global router', sub:'one public name',
+            detail:'Single entry point. Sends every request to the Region marked active and keeps the other at 0 %.' },
+  health: { zone:'global', col:0, row:1, w:150, kind:'ops', icon:'net', title:'Health check', sub:'every 10 seconds', badge:'HEALTHY', bk:'ok',
+            detail:'Calls the health path of the active API. Three failures in a row raise the alarm.' },
+  apiA:   { zone:'ra', col:0, kind:'edge',    icon:'net',     title:'Orders API',      sub:'public endpoint', badge:'SERVING', bk:'ok',
+            detail:'Validates the request and the caller, then calls the orders service.' },
+  svcA:   { zone:'ra', col:1, kind:'compute', icon:'compute', title:'Orders service',  sub:'stateless, 3 copies',
+            detail:'Business logic. Keeps no state, so any copy can answer any request.' },
+  dbA:    { zone:'ra', col:2, kind:'data',    icon:'data',    title:'Orders database', sub:'relational', badge:'WRITER', bk:'ok',
+            detail:'System of record for orders. The only place that accepts writes while Region A is active.' },
+  apiB:   { zone:'rb', col:0, kind:'edge',    icon:'net',     title:'Orders API',      sub:'public endpoint', badge:'STANDBY', bk:'idle',
+            detail:'Same deployment as Region A, receiving no traffic until the router is switched.' },
+  svcB:   { zone:'rb', col:1, kind:'compute', icon:'compute', title:'Orders service',  sub:'stateless, 1 copy',
+            detail:'Same code and version as Region A, scaled down while passive.' },
+  dbB:    { zone:'rb', col:2, kind:'data',    icon:'data',    title:'Orders database', sub:'relational', badge:'REPLICA', bk:'idle',
+            detail:'Read-only copy, about one second behind the writer. Promotion makes it the writer.' },
+};
+
+// from/to: node ids. fromSide/toSide: l | r | t | b. fromAt/toAt: 0..1 along that side (default .5).
+// via: [[x,y],...] forces the route through points. d:'M...' overrides the path entirely (end it 6 units before the node).
+// state: off | idle (how the edge looks before any step touches it). labelAt: 0..1 along the path. labelSide:-1 flips the label side.
+const EDGES = {
+  'c-rt':      { from:'client', to:'router', fromSide:'r', toSide:'l', kind:'call' },
+  'rt-apiA':   { from:'router', to:'apiA',   fromSide:'r', toSide:'l', kind:'call', label:'100 %' },
+  'rt-apiB':   { from:'router', to:'apiB',   fromSide:'r', toSide:'l', fromAt:.75, kind:'call', state:'idle', label:'0 %', labelAt:.93 },
+  'apiA-svcA': { from:'apiA',   to:'svcA',   fromSide:'r', toSide:'l', kind:'call' },
+  'svcA-dbA':  { from:'svcA',   to:'dbA',    fromSide:'r', toSide:'l', kind:'call', label:'SQL' },
+  'apiB-svcB': { from:'apiB',   to:'svcB',   fromSide:'r', toSide:'l', kind:'call', state:'idle' },
+  'svcB-dbB':  { from:'svcB',   to:'dbB',    fromSide:'r', toSide:'l', kind:'call', state:'idle' },
+  'dbA-dbB':   { from:'dbA',    to:'dbB',    fromSide:'b', toSide:'t', kind:'data', label:'async replication', labelSide:-1 },
+  'hc-apiA':   { from:'health', to:'apiA',   fromSide:'t', toSide:'b', fromAt:.75, kind:'call', label:'probe', labelAt:.55 },
+  'hc-rt':     { from:'health', to:'router', fromSide:'t', toSide:'b', kind:'event', label:'health status', labelAt:.3, labelSide:-1 },
+  'hc-ops':    { from:'health', to:'ops',    fromSide:'l', toSide:'r', kind:'alert', state:'off', label:'alarm' },
+  'ops-rt':    { from:'ops',    to:'router', fromSide:'t', toSide:'b', toAt:.25, kind:'control', state:'off', label:'switch traffic', labelAt:.4 },
+  'ops-dbB':   { from:'ops',    to:'dbB',    fromSide:'b', toSide:'b', kind:'control', state:'off', label:'promote the replica' },
+};
+
+// Named starting points. Scenes begin from one of these and then apply step deltas.
+const STATES = {
+  normal: {
+    nodes: { apiB:{mode:'standby'}, svcB:{mode:'standby'}, dbB:{mode:'standby'} },
+    edges: {}, labels: {},
+  },
+  outage: {
+    nodes: {
+      apiA:{mode:'down', badge:'DOWN', bk:'bad'}, svcA:{mode:'down'}, dbA:{mode:'down', badge:'UNREACHABLE', bk:'bad'},
+      apiB:{mode:'standby'}, svcB:{mode:'standby'}, dbB:{mode:'standby'},
+      client:{badge:'ERRORS', bk:'bad'}, health:{badge:'UNHEALTHY', bk:'bad'}, ops:{badge:'PAGED', bk:'warn'},
+    },
+    edges: { 'rt-apiA':'idle', 'apiA-svcA':'idle', 'svcA-dbA':'idle', 'dbA-dbB':'idle', 'hc-ops':'on' },
+    labels: {},
+  },
+};
+
+const SCENES = [
+  { id:'normal', tab:'1. Normal request', start:'normal',
+    desc:'What happens on an ordinary day: every request is answered in Region A while Region B only receives copies of the data.',
+    steps:[
+    { title:'The customer calls one public name',
+      text:'The app always uses the same address. The global router is the only component that knows there are two Regions.',
+      flow:['c-rt'] },
+    { title:'The router sends the request to Region A',
+      text:'Region A is marked active with 100 % of the traffic. Region B stays at 0 %, so it costs little and cannot answer by mistake.',
+      flow:['rt-apiA'] },
+    { title:'The service writes the order',
+      text:'The API checks the caller, the orders service applies the business rules and the database stores the order. Writes happen in one place only.',
+      flow:['apiA-svcA', 'svcA-dbA'] },
+    { title:'The answer goes back the same way',
+      text:'The customer sees the confirmed order. Nothing in the answer depends on Region B.',
+      flow:['~svcA-dbA', '~apiA-svcA', '~rt-apiA', '~c-rt'] },
+    { title:'Meanwhile: the data is copied to Region B',
+      text:'Every committed order is replicated about one second later. This copy is what makes a failover possible without restoring a backup.',
+      flow:['dbA-dbB'], pulse:['dbB'] },
+    { title:'Meanwhile: the health check keeps watching',
+      text:'Every 10 seconds it calls the health path of the API in Region A and reports the result to the router.',
+      flow:['hc-apiA', 'hc-rt'], pulse:['health'] },
+  ]},
+
+  { id:'outage', tab:'2. Region outage', start:'normal',
+    desc:'Region A stops answering. This scene shows what breaks, who notices and why nothing moves by itself.',
+    steps:[
+    { title:'Region A stops answering',
+      text:'The API, the service and the database in Region A become unreachable at the same time. Replication stops because the writer is gone.',
+      nodes:{ apiA:{mode:'down', badge:'DOWN', bk:'bad'}, svcA:{mode:'down'}, dbA:{mode:'down', badge:'UNREACHABLE', bk:'bad'} },
+      edges:{ 'apiA-svcA':'idle', 'svcA-dbA':'idle', 'dbA-dbB':'idle' }, alarm:['apiA', 'dbA'] },
+    { title:'Customer requests fail',
+      text:'The router still points to Region A, so requests reach nothing and time out. The app shows an error and retries.',
+      nodes:{ client:{badge:'ERRORS', bk:'bad'} }, flow:['c-rt', '!rt-apiA'] },
+    { title:'The health check notices',
+      text:'Three probes in a row fail. The health check marks Region A as unhealthy: this is the signal everything else relies on.',
+      nodes:{ health:{badge:'UNHEALTHY', bk:'bad'} }, flow:['!hc-apiA'], alarm:['health'] },
+    { title:'The operator is paged',
+      text:'The alarm reaches the person on call. The decision to fail over is taken by a person because promoting the replica cannot be undone cheaply.',
+      nodes:{ ops:{badge:'PAGED', bk:'warn'} }, edges:{ 'hc-ops':'on', 'rt-apiA':'idle' }, flow:['hc-ops'], pulse:['ops'] },
+    { title:'Region B is intact but still passive',
+      text:'The copy in Region B holds every order except, at most, the last second. It serves nothing until the next scene.',
+      pulse:['apiB', 'svcB', 'dbB'] },
+  ]},
+
+  { id:'failover', tab:'3. Failover', start:'outage',
+    desc:'The operator moves the workload to Region B. Order matters: the database first, the traffic after.',
+    steps:[
+    { title:'The operator starts the failover runbook',
+      text:'First action: promote the replica. Traffic is not moved yet, because requests sent to a read-only database would fail.',
+      nodes:{ ops:{badge:'RUNNING', bk:'info'} }, edges:{ 'ops-dbB':'on' }, flow:['ops-dbB'] },
+    { title:'The replica becomes the writer',
+      text:'The database in Region B now accepts writes. Orders committed in the last second before the outage may be missing: that is the recovery point of this design.',
+      nodes:{ dbB:{mode:'normal', badge:'WRITER', bk:'ok'} }, edges:{ 'dbA-dbB':'off' }, pulse:['dbB'] },
+    { title:'The router switches traffic to Region B',
+      text:'Second action: Region B goes to 100 % and Region A to 0 %. The API and the service in Region B scale up as requests arrive.',
+      nodes:{ apiB:{mode:'normal', badge:'SERVING', bk:'ok'}, svcB:{mode:'normal'} },
+      edges:{ 'ops-rt':'on', 'rt-apiB':'on', 'apiB-svcB':'on', 'svcB-dbB':'on' },
+      labels:{ 'rt-apiA':'0 %', 'rt-apiB':'100 %' }, flow:['ops-rt'] },
+    { title:'Customers are served from Region B',
+      text:'Same address, same request, different Region. The app retries and the order goes through.',
+      nodes:{ client:{badge:'ONLINE', bk:'ok'}, ops:{badge:'DONE', bk:'ok'} },
+      flow:['c-rt', 'rt-apiB', 'apiB-svcB', 'svcB-dbB', ['~svcB-dbB', '~apiB-svcB'], '~rt-apiB'] },
+    { title:'Region A stays out until it is repaired',
+      text:'Nothing is sent back automatically. Once Region A is healthy it is rebuilt as the passive copy, and a planned failback mirrors these steps.',
+      pulse:['apiA', 'dbA'] },
+  ]},
+];
+
+// STACKS (optional): the "Stacks and resources" table under the diagram. One entry per stack (CloudFormation or SAM
+// stack, Terraform state, Azure resource group). name uses <env>, replaced by the environment picked in META.envs.
+// Each resource: icon (ICONS key), logical (logical id or Terraform address), type, name (deployed name, omit when the
+// IaC lets the service generate it), desc (its job in this project), group (service heading), node (id in NODES where
+// the resource is drawn or represented; 'Show' jumps there) or zone (id in ZONES when it is drawn as a zone: VPC,
+// subnet), scene (optional scene id to prefer for that jump).
+const STACKS = [
+  { id:'stk-data', title:'data', tool:'CFN', icon:'data', name:'orders-data-<env>', node:'dbA',
+    desc:'Database and its replica. Deployed first: the service reads the endpoint from its outputs.',
+    resources:[
+      { group:'Database', icon:'data', logical:'OrdersCluster', type:'AWS::RDS::DBCluster', name:'orders-<env>', node:'dbA',
+        desc:'Writer in Region A; stores every order.' },
+      { group:'Database', icon:'data', logical:'OrdersReplica', type:'AWS::RDS::DBCluster', name:'orders-<env>-replica', node:'dbB',
+        desc:'Read replica in Region B; promoted on failover.' },
+    ] },
+  { id:'stk-app', title:'app', tool:'SAM', icon:'compute', name:'orders-app-<env>', node:'svcA',
+    desc:'API and service in both Regions.',
+    resources:[
+      { group:'API', icon:'net', logical:'OrdersApi', type:'AWS::ApiGateway::RestApi', name:'orders-api-<env>', node:'apiA',
+        desc:'Public entry point; checks the caller.' },
+      { group:'Compute', icon:'compute', logical:'OrdersFunction', type:'AWS::Lambda::Function', node:'svcA',
+        desc:'Applies the business rules. Name generated by CloudFormation.' },
+    ] },
+];
+
+/* =====================================================================================================
+   ENGINE: normally no need to edit below
+   ===================================================================================================== */
+const NS = 'http://www.w3.org/2000/svg';
+const $ = (id) => document.getElementById(id);
+const root = document.documentElement, svg = $('svg');
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+const HEAD = 6, GAP = 28, STYLES = { call:'solid', event:'dashed', data:'dotted', control:'dashed', alert:'solid' };
+
+function el(tag, attrs, parent, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function iconTile(key, x, y, size, parent) {
+  const g = el('g', { class:'ico' }, parent);
+  el('rect', { x, y, width:size, height:size, rx:6, class:'tile' }, g);
+  if (ICONS[key]) el('image', { href:ICONS[key], x:x + 3, y:y + 3, width:size - 6, height:size - 6 }, g);
+}
+
+/* ---------- layout: grid cells to coordinates ---------- */
+const ZONE = {};
+for (const z of ZONES) ZONE[z.id] = z;
+for (const n of Object.values(NODES)) {
+  n.w ??= META.node[0]; n.h ??= META.node[1];
+  const z = ZONE[n.zone];
+  if (!z || n.col == null) continue;
+  const [px, py] = z.pad || [20, 56];
+  const cw = z.cell ? z.cell[0] : (z.w - 2 * px) / (z.cols || 1), ch = z.cell ? z.cell[1] : n.h + 28;
+  n.x = z.x + px + n.col * cw + (cw - n.w) / 2;
+  n.y = z.y + py + (n.row || 0) * ch;
+}
+
+/* ---------- routing: node anchors to an orthogonal path with rounded corners ---------- */
+function anchor(n, side, at = 0.5) {
+  if (side === 'l') return [n.x, n.y + n.h * at];
+  if (side === 'r') return [n.x + n.w, n.y + n.h * at];
+  if (side === 't') return [n.x + n.w * at, n.y];
+  return [n.x + n.w * at, n.y + n.h];
+}
+function route(e) {
+  const A = NODES[e.from], B = NODES[e.to];
+  const dx = (B.x + B.w / 2) - (A.x + A.w / 2), dy = (B.y + B.h / 2) - (A.y + A.h / 2);
+  const wide = Math.abs(dx) >= Math.abs(dy);
+  const fs = e.fromSide || (wide ? (dx > 0 ? 'r' : 'l') : (dy > 0 ? 'b' : 't'));
+  const ts = e.toSide || (wide ? (dx > 0 ? 'l' : 'r') : (dy > 0 ? 't' : 'b'));
+  const a = anchor(A, fs, e.fromAt), b = anchor(B, ts, e.toAt);
+  const hA = fs === 'l' || fs === 'r', hB = ts === 'l' || ts === 'r';
+  const pts = [a];
+  if (e.via) {
+    // Join the given points with right-angle elbows: leave the node straight, arrive straight.
+    let horiz = hA;
+    for (const p of [...e.via, b]) {
+      const q = pts[pts.length - 1], last = p === b;
+      if (q[0] !== p[0] && q[1] !== p[1]) {
+        const first = last ? !hB : horiz;
+        pts.push(first ? [p[0], q[1]] : [q[0], p[1]]);
+        horiz = !first;
+      } else horiz = q[1] !== p[1];
+      pts.push(p);
+    }
+  } else {
+    if (hA && hB) {
+      const mx = fs !== ts ? (a[0] + b[0]) / 2 : fs === 'r' ? Math.max(a[0], b[0]) + GAP : Math.min(a[0], b[0]) - GAP;
+      if (fs === ts || a[1] !== b[1]) pts.push([mx, a[1]], [mx, b[1]]);
+    } else if (!hA && !hB) {
+      const my = fs !== ts ? (a[1] + b[1]) / 2 : fs === 'b' ? Math.max(a[1], b[1]) + GAP : Math.min(a[1], b[1]) - GAP;
+      if (fs === ts || a[0] !== b[0]) pts.push([a[0], my], [b[0], my]);
+    } else pts.push(hA ? [b[0], a[1]] : [a[0], b[1]]);
+    pts.push(b);
+  }
+  // Stop HEAD units before the node so the arrowhead tip lands on its border.
+  const p = pts[pts.length - 2], len = Math.hypot(b[0] - p[0], b[1] - p[1]) || 1;
+  pts[pts.length - 1] = [b[0] - (b[0] - p[0]) / len * HEAD, b[1] - (b[1] - p[1]) / len * HEAD];
+  return pts;
+}
+function roundPath(pts, r = 9) {
+  const f = (v) => Math.round(v * 10) / 10;
+  let d = `M${f(pts[0][0])},${f(pts[0][1])}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i], [x2, y2] = pts[i + 1];
+    const l1 = Math.hypot(x1 - x0, y1 - y0), l2 = Math.hypot(x2 - x1, y2 - y1), k = Math.min(r, l1 / 2, l2 / 2);
+    if (!k) continue;
+    d += ` L${f(x1 - (x1 - x0) / l1 * k)},${f(y1 - (y1 - y0) / l1 * k)} Q${f(x1)},${f(y1)} ${f(x1 + (x2 - x1) / l2 * k)},${f(y1 + (y2 - y1) / l2 * k)}`;
+  }
+  const z = pts[pts.length - 1];
+  return d + ` L${f(z[0])},${f(z[1])}`;
+}
+
+/* ---------- build the static scene ---------- */
+svg.setAttribute('viewBox', `0 0 ${META.size[0]} ${META.size[1]}`);
+const L = { zones: el('g', {}, svg), edges: el('g', {}, svg), nodes: el('g', {}, svg), fx: el('g', {}, svg) };
+
+// A zone hides itself in any state where every node drawn inside it is hidden (keep:true opts out).
+const zoneEls = [];
+for (const z of ZONES) {
+  const g = el('g', { class:'zone-g' }, L.zones);
+  el('rect', { x:z.x, y:z.y, width:z.w, height:z.h, rx:z.inner ? 8 : 12, class:'zone' + (z.inner ? ' inner' : '') }, g);
+  if (z.icon) iconTile(z.icon, z.x + 10, z.y + 8, 22, g);
+  el('text', { x:z.x + (z.icon ? 40 : 12), y:z.y + 23, class:'zone-label' }, g, z.label);
+  const inside = Object.keys(NODES).filter((id) => {
+    const n = NODES[id], cx = n.x + n.w / 2, cy = n.y + n.h / 2;
+    return n.zone === z.id || (cx >= z.x && cx <= z.x + z.w && cy >= z.y && cy <= z.y + z.h);
+  });
+  zoneEls.push({ g, z, inside });
+}
+
+const edgeEls = {};
+for (const [id, e] of Object.entries(EDGES)) {
+  const g = el('g', {}, L.edges);
+  const path = el('path', { d: e.d || roundPath(route(e)) }, g);
+  const len = path.getTotalLength();
+  if (e.arrow !== false) {
+    const p = path.getPointAtLength(Math.max(0, len - 4)), q = path.getPointAtLength(len);
+    const deg = Math.atan2(q.y - p.y, q.x - p.x) * 180 / Math.PI;
+    el('polygon', { points:`${HEAD},0 -5,-5.5 -5,5.5`, transform:`translate(${q.x},${q.y}) rotate(${deg})` }, g);
+  }
+  let label = null;
+  if (e.label) {
+    const at = len * (e.labelAt ?? 0.5), p = path.getPointAtLength(at), q = path.getPointAtLength(Math.min(len, at + 2));
+    const vertical = Math.abs(q.y - p.y) > Math.abs(q.x - p.x), side = e.labelSide || 1;
+    label = el('text', vertical
+      ? { x:p.x + 9 * side, y:p.y + 4, 'text-anchor': side > 0 ? 'start' : 'end', class:'edge-label' }
+      : { x:p.x, y: side > 0 ? p.y - 7 : p.y + 16, 'text-anchor':'middle', class:'edge-label' }, g, e.label);
+  }
+  edgeEls[id] = { g, path, label, e, len };
+}
+
+const nodeEls = {};
+for (const [id, n] of Object.entries(NODES)) {
+  const g = el('g', { tabindex:0, role:'button', 'data-id':id }, L.nodes);
+  el('rect', { x:n.x, y:n.y, width:n.w, height:n.h, rx:9, class:'box' }, g);
+  if (n.icon) iconTile(n.icon, n.x + 8, n.y + (n.h - 36) / 2, 36, g);
+  const tx = n.x + (n.icon ? 52 : 12);
+  el('text', { x:tx, y:n.y + n.h / 2 - 4, class:'t' }, g, n.title);
+  const sub = el('text', { x:tx, y:n.y + n.h / 2 + 13, class:'s' }, g);
+  const badge = el('g', {}, g);
+  const br = el('rect', { rx:9, height:18, y:n.y - 9 }, badge);
+  const bt = el('text', { 'text-anchor':'middle', y:n.y + 4 }, badge);
+  nodeEls[id] = { g, sub, badge, br, bt, n, tx };
+}
+
+/* ---------- state ---------- */
+let pinned = null, shown = { nodes:{}, edges:{}, labels:{} };
+function setNode(id, st) {
+  const o = nodeEls[id], n = o.n, mode = st.mode && st.mode !== 'normal' ? ' ' + st.mode : '';
+  o.g.setAttribute('class', `node k-${n.kind}${mode}${pinned === id ? ' pinned' : ''}`);
+  o.g.setAttribute('tabindex', st.mode === 'hidden' ? -1 : 0);
+  const subText = st.sub ?? n.sub ?? '', text = st.badge ?? n.badge ?? '';
+  o.sub.textContent = '';
+  subText.split('\n').forEach((line, i) => el('tspan', { x:o.tx, dy: i ? 13 : 0 }, o.sub, line));
+  o.badge.setAttribute('class', 'badge ' + (st.bk ?? n.bk ?? 'idle'));
+  o.badge.style.display = text ? '' : 'none';
+  o.bt.textContent = text;
+  if (text) {
+    const w = Math.ceil(o.bt.getComputedTextLength()) + 16;      // measured, not estimated
+    o.br.setAttribute('width', w); o.br.setAttribute('x', n.x + n.w - w - 8);
+    o.bt.setAttribute('x', n.x + n.w - w / 2 - 8);
+  }
+  o.g.setAttribute('aria-label', [n.title, subText.replace('\n', ' '), text && 'state ' + text, n.detail].filter(Boolean).join('. '));
+  o.g.setAttribute('aria-pressed', pinned === id);
+}
+function setEdge(id, state) {
+  const o = edgeEls[id], e = o.e, st = state ?? e.state ?? 'on';
+  const style = ['solid', 'dashed', 'dotted'].includes(st) ? st : (e.style || STYLES[e.kind] || 'solid');
+  o.g.setAttribute('class', `edge k-${e.kind || 'call'} s-${style}${st === 'off' || st === 'idle' ? ' ' + st : ''}`);
+}
+function mergeState(base, delta) {
+  const out = { nodes:{ ...base.nodes }, edges:{ ...base.edges }, labels:{ ...base.labels } };
+  for (const [k, v] of Object.entries(delta.nodes || {})) out.nodes[k] = { ...(out.nodes[k] || {}), ...v };
+  Object.assign(out.edges, delta.edges || {});
+  Object.assign(out.labels, delta.labels || {});
+  return out;
+}
+function stateAt(sceneIdx, stepIdx) {
+  let st = mergeState({ nodes:{}, edges:{}, labels:{} }, STATES[SCENES[sceneIdx].start] || {});
+  for (let i = 0; i <= stepIdx; i++) st = mergeState(st, SCENES[sceneIdx].steps[i]);
+  return st;
+}
+function render(st) {
+  shown = st;
+  for (const id in NODES) setNode(id, st.nodes[id] || {});
+  for (const o of zoneEls)
+    o.g.classList.toggle('hidden', !o.z.keep && o.inside.length > 0 && o.inside.every((id) => (st.nodes[id] || {}).mode === 'hidden'));
+  for (const id in EDGES) {
+    setEdge(id, st.edges[id]);
+    if (edgeEls[id].label) edgeEls[id].label.textContent = st.labels[id] ?? EDGES[id].label;
+  }
+  paintDetail();
+}
+
+/* ---------- animation ---------- */
+let epoch = 0, speed = 1;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms / speed));
+function parseFlow(raw) {
+  const id = raw.replace(/^[~!]/, '');
+  return { ...edgeEls[id], reverse: raw[0] === '~', dead: raw[0] === '!' };
+}
+function cross(pt) {
+  const c = el('g', {}, L.fx);
+  el('line', { x1:pt.x - 9, y1:pt.y - 9, x2:pt.x + 9, y2:pt.y + 9, class:'cross' }, c);
+  el('line', { x1:pt.x - 9, y1:pt.y + 9, x2:pt.x + 9, y2:pt.y - 9, class:'cross' }, c);
+}
+const pointAt = (f, p) => f.path.getPointAtLength((f.reverse ? 1 - p : p) * f.len);
+function travel(f) {
+  return new Promise((resolve) => {
+    const my = epoch, dur = Math.max(450, f.len / 0.42) / speed, stop = f.dead ? 0.62 : 1;
+    const dot = el('circle', { r:6, class:'packet k-' + (f.e.kind || 'call') }, L.fx);
+    const t0 = performance.now();
+    (function tick(now) {
+      if (my !== epoch) { dot.remove(); return resolve(false); }
+      const k = Math.min(1, (now - t0) / dur), pt = pointAt(f, k * stop);
+      dot.setAttribute('cx', pt.x); dot.setAttribute('cy', pt.y);
+      if (k < 1) return requestAnimationFrame(tick);
+      dot.remove();
+      if (f.dead) cross(pt);
+      resolve(true);
+    })(t0);
+  });
+}
+function ring(id, cls) {
+  const n = NODES[id];
+  el('rect', { x:n.x - 4, y:n.y - 4, width:n.w + 8, height:n.h + 8, rx:12, class:'ring ' + cls }, L.fx);
+}
+// instant = no moving packets: used on first paint, for reduced motion and for print.
+async function runStep(si, ti, instant) {
+  const my = ++epoch, step = SCENES[si].steps[ti];
+  L.fx.textContent = '';
+  for (const id of step.pulse || []) ring(id, 'pulse-ring');
+  for (const id of step.alarm || []) ring(id, 'alarm-ring');
+  for (const item of step.flow || []) {
+    const group = [].concat(item).map(parseFlow);
+    if (instant) { group.forEach((f) => (f.dead ? cross(pointAt(f, 0.62)) : f.g.classList.add('lit'))); continue; }
+    await Promise.all(group.map(async (f) => { if (await travel(f) && my === epoch && !f.dead) f.g.classList.add('lit'); }));
+    if (my !== epoch) return false;
+    await sleep(120);
+    if (my !== epoch) return false;
+  }
+  return true;
+}
+
+/* ---------- navigation ---------- */
+let cur = { s:-1, t:0 }, playing = false, timer = null;
+function buildTabs() {
+  SCENES.forEach((sc, i) => {
+    const b = document.createElement('button');
+    b.className = 'tab'; b.type = 'button'; b.id = 'tab-' + i; b.textContent = sc.tab;
+    b.setAttribute('role', 'tab'); b.setAttribute('aria-controls', 'stage');
+    b.onclick = () => { stop(); go(i, 0); };
+    $('tabs').appendChild(b);
+  });
+  $('tabs').addEventListener('keydown', (e) => {
+    const n = SCENES.length, i = { ArrowRight:(cur.s + 1) % n, ArrowLeft:(cur.s - 1 + n) % n, Home:0, End:n - 1 }[e.key];
+    if (i == null) return;
+    e.preventDefault(); stop(); go(i, 0); $('tab-' + i).focus();
+  });
+}
+function buildDots() {
+  const d = $('dots'); d.textContent = '';
+  SCENES[cur.s].steps.forEach((st, i) => {
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'dot'; b.title = `${i + 1}. ${st.title}`;
+    b.setAttribute('aria-label', `Step ${i + 1}: ${st.title}`);
+    b.onclick = () => { stop(); go(cur.s, i); };
+    d.appendChild(b);
+  });
+}
+function paintChrome() {
+  const sc = SCENES[cur.s], step = sc.steps[cur.t];
+  [...$('tabs').children].forEach((b, i) => { b.setAttribute('aria-selected', i === cur.s); b.tabIndex = i === cur.s ? 0 : -1; });
+  [...$('dots').children].forEach((d, i) => {
+    d.className = 'dot' + (i < cur.t ? ' done' : i === cur.t ? ' cur' : '');
+    i === cur.t ? d.setAttribute('aria-current', 'step') : d.removeAttribute('aria-current');
+  });
+  $('stage').setAttribute('aria-labelledby', 'tab-' + cur.s);
+  $('scene-desc').textContent = sc.desc || '';
+  $('cap-count').textContent = `Step ${cur.t + 1} of ${sc.steps.length}`;
+  $('cap-title').textContent = step.title;
+  $('cap-text').textContent = step.text;
+  $('play').textContent = playing ? 'Pause' : 'Play';
+  $('play').setAttribute('aria-pressed', playing);
+  try { history.replaceState(null, '', `#scene=${cur.s + 1}&step=${cur.t + 1}`); } catch (err) { /* file previews may forbid it */ }
+}
+async function go(s, t, instant) {
+  clearTimeout(timer);
+  if (s !== cur.s) { cur = { s, t }; buildDots(); } else cur = { s, t };
+  render(stateAt(s, t));
+  paintChrome();
+  const finished = await runStep(s, t, instant || reduced.matches);
+  if (finished && playing) timer = setTimeout(advance, (SCENES[s].steps[t].hold ?? 1800) * (reduced.matches ? 1.6 : 1) / speed);
+}
+function atEnd() { return cur.s === SCENES.length - 1 && cur.t === SCENES[cur.s].steps.length - 1; }
+function advance() { if (atEnd()) { stop(); paintChrome(); } else next(); }
+function next() {
+  if (cur.t + 1 < SCENES[cur.s].steps.length) return go(cur.s, cur.t + 1);
+  go((cur.s + 1) % SCENES.length, 0);
+}
+function prev() {
+  if (cur.t > 0) return go(cur.s, cur.t - 1);
+  const s = (cur.s - 1 + SCENES.length) % SCENES.length;
+  go(s, SCENES[s].steps.length - 1);
+}
+function stop() { playing = false; clearTimeout(timer); }
+function togglePlay() {
+  if (playing) { stop(); return paintChrome(); }
+  playing = true;
+  atEnd() ? go(0, 0) : go(cur.s, cur.t);
+}
+
+/* ---------- tooltip and pinned detail ---------- */
+function showTip(id) {
+  const n = NODES[id], tip = $('tip');
+  tip.textContent = '';
+  const b = document.createElement('b'); b.textContent = n.title;
+  tip.append(b, n.detail || n.sub || '');
+  tip.hidden = false;
+  const box = nodeEls[id].g.getBoundingClientRect(), st = $('stage').getBoundingClientRect();
+  const left = Math.max(4, Math.min(box.left - st.left, st.width - tip.offsetWidth - 4));
+  const below = box.bottom - st.top + 8;
+  tip.style.left = left + 'px';
+  tip.style.top = (below + tip.offsetHeight > st.height ? box.top - st.top - tip.offsetHeight - 8 : below) + 'px';
+}
+function hideTip() { $('tip').hidden = true; }
+function paintDetail() {
+  $('detail').hidden = !pinned;
+  $('info').classList.toggle('two', !!pinned);
+  if (!pinned) return;
+  const n = NODES[pinned], st = shown.nodes[pinned] || {}, badge = st.badge ?? n.badge;
+  $('d-title').textContent = n.title;
+  $('d-state').textContent = [badge && 'State: ' + badge, st.sub ?? n.sub].filter(Boolean).join(' | ').replace('\n', ' ');
+  $('d-text').textContent = n.detail || '';
+}
+function pin(id) {
+  const before = pinned;
+  pinned = id && id !== pinned ? id : null;
+  for (const k of [before, pinned]) if (k) setNode(k, shown.nodes[k] || {});
+  paintDetail();
+}
+for (const [id, o] of Object.entries(nodeEls)) {
+  o.g.addEventListener('mouseenter', () => showTip(id));
+  o.g.addEventListener('mouseleave', hideTip);
+  o.g.addEventListener('focus', () => showTip(id));
+  o.g.addEventListener('blur', hideTip);
+  o.g.addEventListener('click', () => pin(id));
+  o.g.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pin(id); } });
+}
+$('detail-close').onclick = () => { const id = pinned; pin(null); if (id) nodeEls[id].g.focus(); };
+
+/* ---------- legend, header, theme ---------- */
+function buildLegend() {
+  const used = [...new Set(Object.values(EDGES).map((e) => e.kind || 'call'))];
+  const add = (cls, text, draw) => {
+    const s = document.createElement('span'), g = el('svg', { width:34, height:12, class:cls, 'aria-hidden':'true' }, s);
+    draw(g); s.append(text); $('legend').appendChild(s);
+  };
+  for (const k of used) add(`edge k-${k} s-${STYLES[k]}`, KINDS[k] || k, (g) => el('line', { x1:1, y1:6, x2:33, y2:6 }, g));
+  if (SCENES.some((sc) => sc.steps.some((st) => [].concat(...(st.flow || [])).some((f) => f[0] === '!'))))
+    add('', 'blocked request', (g) => { el('line', { x1:11, y1:1, x2:23, y2:11, class:'cross' }, g); el('line', { x1:11, y1:11, x2:23, y2:1, class:'cross' }, g); });
+  const tail = document.createElement('span');
+  tail.textContent = 'Hover or focus a box for its description; click to pin it.';
+  $('legend').appendChild(tail);
+}
+const isDark = () => (root.dataset.theme ? root.dataset.theme === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches);
+function setTheme(t) {
+  if (t === 'dark' || t === 'light') root.dataset.theme = t;
+  $('theme').textContent = isDark() ? 'Light theme' : 'Dark theme';
+}
+$('theme').onclick = () => setTheme(isDark() ? 'light' : 'dark');
+let themeBeforePrint;
+addEventListener('beforeprint', () => {          // paper: light palette, current step in its finished state
+  themeBeforePrint = root.dataset.theme; root.dataset.theme = 'light';
+  stop(); go(cur.s, cur.t, true);
+});
+addEventListener('afterprint', () => { themeBeforePrint ? (root.dataset.theme = themeBeforePrint) : delete root.dataset.theme; });
+
+$('next').onclick = () => { stop(); next(); };
+$('prev').onclick = () => { stop(); prev(); };
+$('play').onclick = togglePlay;
+$('speed').onchange = (e) => { speed = parseFloat(e.target.value); };
+addEventListener('keydown', (e) => {
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  const t = e.target, tag = t.tagName, inTabs = t.closest && t.closest('[role="tablist"]');
+  const onControl = t.closest && t.closest('button, select, input, [role="button"]');
+  if (e.key === 'Escape') { hideTip(); if (pinned) $('detail-close').onclick(); }
+  else if (e.key === ' ' && !onControl) { e.preventDefault(); togglePlay(); }
+  else if (e.key === 'ArrowRight' && !inTabs && tag !== 'SELECT') { stop(); next(); }
+  else if (e.key === 'ArrowLeft' && !inTabs && tag !== 'SELECT') { stop(); prev(); }
+  else if (/^[0-9]$/.test(e.key) && tag !== 'SELECT' && tag !== 'INPUT') {
+    const i = e.key === '0' ? 9 : +e.key - 1;
+    if (SCENES[i]) { stop(); go(i, 0); }
+  }
+});
+
+/* ---------- stacks and resources catalog (optional STACKS in DATA) ---------- */
+const CAT = typeof STACKS !== 'undefined' && Array.isArray(STACKS) ? STACKS : [];
+const ENVS = (META.envs && META.envs.length) ? META.envs : null;
+let catEnv = ENVS ? ENVS[0] : null, lastRow = null;
+const envName = (v) => (v && catEnv ? v.replaceAll('<env>', catEnv) : v);
+// A target is {node:id} or {zone:id}. A zone is visible when one of its nodes is (or keep:true / no nodes).
+function visibleIn(target, st) {
+  if (target.node) return (st.nodes[target.node] || {}).mode !== 'hidden';
+  const o = zoneEls.find((x) => x.z.id === target.zone);
+  return !!o && (o.z.keep || !o.inside.length || o.inside.some((id) => (st.nodes[id] || {}).mode !== 'hidden'));
+}
+function whereVisible(target, prefer) {
+  const ids = SCENES.map((sc, i) => i), first = SCENES.findIndex((sc) => sc.id === prefer);
+  const order = first >= 0 ? [first, ...ids.filter((i) => i !== first)] : ids;
+  for (const s of order)
+    for (let t = SCENES[s].steps.length - 1; t >= 0; t--)
+      if (visibleIn(target, stateAt(s, t))) return { s, t };
+  return null;
+}
+const targetOk = (t) => (t.node ? !!NODES[t.node] : !!ZONE[t.zone]);
+const targetName = (t) => (t.node ? NODES[t.node].title : ZONE[t.zone].label);
+async function showInDiagram(target, prefer, row) {
+  const w = targetOk(target) && whereVisible(target, prefer);
+  if (!w) return;
+  stop();
+  await go(w.s, w.t, true);
+  if (target.node) {
+    if (pinned !== target.node) pin(target.node);
+    ring(target.node, 'pulse-ring');
+  } else {
+    if (pinned) pin(null);
+    const z = ZONE[target.zone];
+    el('rect', { x:z.x - 3, y:z.y - 3, width:z.w + 6, height:z.h + 6, rx:14, class:'zone-ring' }, L.fx);
+    el('rect', { x:z.x - 3, y:z.y - 3, width:z.w + 6, height:z.h + 6, rx:14, class:'ring pulse-ring' }, L.fx);
+  }
+  lastRow = row || null;
+  $('back-cat').hidden = !lastRow;
+  $('stage').scrollIntoView({ behavior: reduced.matches ? 'auto' : 'smooth', block:'start' });
+  if (target.node) nodeEls[target.node].g.focus({ preventScroll:true });
+  else if (lastRow) $('back-cat').focus({ preventScroll:true });
+}
+function icoImg(key, label) {
+  const img = document.createElement('img');
+  img.className = 'cat-ico'; img.alt = label || ''; img.width = 30; img.height = 30;
+  if (ICONS[key]) img.src = ICONS[key];
+  return img;
+}
+function code(text) { const c = document.createElement('code'); c.textContent = text; return c; }
+function goButton(target, prefer, label, row) {
+  const b = document.createElement('button');
+  b.type = 'button'; b.className = 'btn go'; b.textContent = label;
+  b.setAttribute('aria-label', label + ': ' + targetName(target));
+  b.onclick = () => showInDiagram(target, prefer, row);
+  return b;
+}
+function buildCatalog() {
+  if (!CAT.length) return;
+  $('catalog').hidden = false; $('cat-link').hidden = false;
+  $('cat-link').onclick = () => $('catalog').scrollIntoView({ behavior: reduced.matches ? 'auto' : 'smooth' });
+  $('back-cat').onclick = () => {
+    if (!lastRow) return;
+    lastRow.scrollIntoView({ behavior: reduced.matches ? 'auto' : 'smooth', block:'center' });
+    lastRow.classList.add('hit'); setTimeout(() => lastRow && lastRow.classList.remove('hit'), 2200);
+    const b = lastRow.querySelector('button'); if (b) b.focus({ preventScroll:true });
+  };
+  const total = CAT.reduce((n, st) => n + (st.resources || []).length, 0);
+  $('cat-desc').textContent = `${CAT.length} stack${CAT.length > 1 ? 's' : ''}, ${total} resources, taken from the IaC of this repository. ` +
+    "'Show' opens the diagram at that resource; 'Back to the resource table' returns here.";
+  if (ENVS) {
+    for (const e of ENVS) {
+      const b = document.createElement('button');
+      b.type = 'button'; b.textContent = e; b.setAttribute('aria-pressed', e === catEnv);
+      b.onclick = () => { catEnv = e; [...$('cat-env').children].forEach((x) => x.setAttribute('aria-pressed', x === b)); paintNames(); };
+      $('cat-env').appendChild(b);
+    }
+  } else $('cat-env').hidden = true;
+  for (const st of CAT) {
+    const art = document.createElement('article');
+    art.className = 'stk'; art.id = 'stk-' + st.id;
+    const head = document.createElement('div'); head.className = 'stk-head';
+    head.appendChild(icoImg(st.icon, ''));
+    const grow = document.createElement('div'); grow.className = 'grow';
+    const h = document.createElement('h3');
+    h.append(st.title);
+    if (st.tool) { const p = document.createElement('span'); p.className = 'pill'; p.textContent = st.tool; h.appendChild(p); }
+    const nm = code(''); nm.dataset.name = st.name || ''; h.appendChild(nm);
+    const d = document.createElement('p'); d.textContent = `${st.desc || ''} (${(st.resources || []).length} resources)`;
+    grow.append(h, d); head.appendChild(grow);
+    if (st.node && NODES[st.node]) head.appendChild(goButton({ node:st.node }, st.scene, 'Show stack', null));
+    art.appendChild(head);
+    const tw = document.createElement('div'); tw.className = 'tw';
+    const table = document.createElement('table');
+    table.innerHTML = '<colgroup><col style="width:46px"><col style="width:19%"><col style="width:19%"><col style="width:21%"><col><col style="width:84px"></colgroup><thead><tr><th scope="col"><span class="vh">Icon</span></th><th scope="col">Logical ID</th><th scope="col">Type</th><th scope="col">Deployed name</th><th scope="col">Purpose in this project</th><th scope="col">Diagram</th></tr></thead>';
+    const tb = document.createElement('tbody');
+    let group = null;
+    for (const r of st.resources || []) {
+      if (r.group && r.group !== group) {
+        group = r.group;
+        const gr = document.createElement('tr'); gr.className = 'grp-row';
+        const td = document.createElement('td'); td.colSpan = 6; td.className = 'grp'; td.textContent = group;
+        gr.appendChild(td); tb.appendChild(gr);
+      }
+      const tr = document.createElement('tr');
+      tr.dataset.q = [r.logical, r.type, r.name, r.desc, r.group, st.title].filter(Boolean).join(' ').toLowerCase();
+      const purpose = document.createElement('span'); purpose.textContent = r.desc || '';
+      const cells = [icoImg(r.icon, r.type), code(r.logical || ''), code(r.type || ''), null, purpose, null];
+      if (r.name) { cells[3] = code(''); cells[3].dataset.name = r.name; }
+      else { cells[3] = document.createElement('span'); cells[3].className = 'gen'; cells[3].textContent = 'generated'; }
+      cells[2].className = 'type';
+      const target = r.node ? { node:r.node } : r.zone ? { zone:r.zone } : null;
+      if (target && targetOk(target)) cells[5] = goButton(target, r.scene, 'Show', tr);
+      else { cells[5] = document.createElement('span'); cells[5].className = 'gen'; cells[5].textContent = 'not drawn'; }
+      for (const c of cells) { const td = document.createElement('td'); td.appendChild(c); tr.appendChild(td); }
+      tb.appendChild(tr);
+    }
+    table.appendChild(tb); tw.appendChild(table);
+    if ((st.resources || []).length) art.appendChild(tw);
+    $('cat-list').appendChild(art);
+  }
+  paintNames();
+  $('cat-q').addEventListener('input', (e) => filterCatalog(e.target.value));
+}
+function paintNames() { for (const c of $('cat-list').querySelectorAll('[data-name]')) c.textContent = envName(c.dataset.name); }
+function filterCatalog(q) {
+  q = q.trim().toLowerCase();
+  for (const art of $('cat-list').children) {
+    let shown = 0, grp = null, grpShown = 0;
+    const flush = () => { if (grp) grp.hidden = q && !grpShown; };
+    for (const tr of art.querySelectorAll('tbody tr')) {
+      if (tr.classList.contains('grp-row')) { flush(); grp = tr; grpShown = 0; continue; }
+      const ok = !q || tr.dataset.q.includes(q);
+      tr.hidden = !ok; if (ok) { shown++; grpShown++; }
+    }
+    flush();
+    art.hidden = q && !shown;
+  }
+}
+
+/* ---------- start: autoplay is off; the first step is drawn in its finished state ---------- */
+function fromHash() {
+  const q = new URLSearchParams(location.hash.slice(1));
+  const s = Math.min(Math.max((+q.get('scene') || 1) - 1, 0), SCENES.length - 1);
+  const t = Math.min(Math.max((+q.get('step') || 1) - 1, 0), SCENES[s].steps.length - 1);
+  return { s, t, theme: q.get('theme') };
+}
+document.title = META.title;
+$('title').textContent = META.title;
+$('subtitle').textContent = META.subtitle || '';
+$('asof').textContent = [META.asOf && 'As of ' + META.asOf, META.source && 'Source: ' + META.source].filter(Boolean).join(' | ');
+buildTabs();
+buildLegend();
+buildCatalog();
+const start = fromHash();
+setTheme(start.theme);
+go(start.s, start.t, true);
+requestAnimationFrame(() => requestAnimationFrame(() => svg.classList.remove('boot')));
+addEventListener('hashchange', () => { const h = fromHash(); if (h.s !== cur.s || h.t !== cur.t) { stop(); go(h.s, h.t, true); } });
+</script>
+</body>
+</html>

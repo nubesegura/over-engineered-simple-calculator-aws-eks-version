@@ -12,14 +12,14 @@ detects which tool owns the environment from what exists (no marker tag):
 
 Subcommands:
 
-    check --tool T --env E   used before a deploy or a plan with tool T (the GitHub variable IAC_TOOL)
+    check --tool T --env E   used before a deploy or a plan with tool T (deploy.yml passes cloudformation)
         0  the environment is free or already owned by T
         2  the environment is owned by the other tool
         3  both tools own resources (inconsistent; fix by hand)
         4  ownership could not be determined (permissions, network, malformed response, bad arguments)
 
     detect --env E           used by the destroy workflow, which removes what exists with the tool that
-                             created it, whatever IAC_TOOL says. Prints one line on stdout:
+                             created it. Prints one line on stdout:
                              owner=terraform|cloudformation|none|both
         0  owner terraform, cloudformation or none
         3  both
