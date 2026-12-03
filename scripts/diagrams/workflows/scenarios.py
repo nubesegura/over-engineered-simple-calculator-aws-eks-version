@@ -758,11 +758,139 @@ kn(
     f=2,
     note="The caller account differs from AWS_ACCOUNT_ID.",
 )
+
+
+def rs(
+    id: str,
+    title: str,
+    desc: str,
+    res: str,
+    t: str,
+    ref: str,
+    note: str,
+    f: int | None = None,
+    skip: list[int] | None = None,
+) -> None:
+    a: dict[str, Any] = {"id": "scan", "stage": "r_scan", "lane": 0, "via": "custom-rules-scan.yml", "note": note}
+    if f is not None:
+        a.update(outcome="failed", failAt=f)
+    if skip:
+        a["skip"] = skip
+    add(
+        id,
+        "Custom rules scan",
+        title,
+        desc,
+        res,
+        t,
+        ("Pull request to " if t == "pr" else "Push to ") + ref,
+        ref,
+        [],
+        "custom-rules-scan.yml",
+        [a],
+    )
+
+
+rs(
+    "r-pr-dev",
+    "PR to develop: dev controls pass",
+    "A pull request to develop. The target branch develop maps to dev, so only SC-AWS-S3-001 and SC-AWS-S3-003 run. CI starts at the same time as a separate workflow.",
+    "Green: PASSED 2, FAILED 0 (SC-AWS-S3-001 on the two buckets of storage.yaml; 003 is Terraform only and matches nothing). Same counts as a local run on the develop tree on 2026-12-02.",
+    "pr",
+    "develop",
+    "Environment dev; the summary shows PASSED 2, FAILED 0, EXCEPTED 0, REJECTED-SKIP 0.",
+)
+rs(
+    "r-push-dev",
+    "Push to develop: dev controls pass",
+    "The merge of a pull request, or a direct push, to develop. The pushed branch decides: dev. Nothing is deployed: Deploy DEV is manual.",
+    "Green: PASSED 2, FAILED 0. Nothing deployed.",
+    "push",
+    "develop",
+    "Environment dev; PASSED 2, FAILED 0.",
+)
+rs(
+    "r-pr-main",
+    "PR to main: prod controls pass",
+    "A pull request from develop to main. The target branch main maps to prod: SC-AWS-S3-001 to 004 run.",
+    "Green: PASSED 4, FAILED 0 (001 and 002 on the two buckets; 003 and 004 are Terraform only). Same counts as the local run of 2026-12-02.",
+    "pr",
+    "main",
+    "Environment prod; the summary shows PASSED 4, FAILED 0, EXCEPTED 0, REJECTED-SKIP 0.",
+)
+rs(
+    "r-push-main",
+    "Push to main: prod controls pass",
+    "The merge of develop into main. The same push also starts Deploy PROD and CI; they run in parallel and none of them waits for this scan.",
+    "Green: PASSED 4, FAILED 0. Deploy PROD is not affected by this run, whatever its result.",
+    "push",
+    "main",
+    "Environment prod; PASSED 4, FAILED 0.",
+)
+rs(
+    "r-fail",
+    "Failed control, no exception",
+    "Example: a pull request to main turns off versioning on a bucket of storage.yaml. SC-AWS-S3-002 is a prod control, so the same change passes on a pull request to develop. Deduced from the code, not run.",
+    "Red: FAILED 1 with the resource in the blocking table. The merge is blocked only if the check is required in the branch rules of main; after a merge the scan of the push to main is red too, but Deploy PROD still runs.",
+    "pr",
+    "main",
+    "SC-AWS-S3-002 fails on one bucket and exceptions.yaml has no entry for it.",
+    f=7,
+)
+rs(
+    "r-skip",
+    "Inline skip is rejected",
+    "A Metadata skip of a custom control is added to a bucket in storage.yaml instead of asking for an exception. Deduced from the code, not run.",
+    "Red: REJECTED-SKIP 1 blocks like a failure. The way out is a reviewed entry in exceptions.yaml of the rules repository and a new pin.",
+    "pr",
+    "develop",
+    "The skip is not honoured: the result counts as REJECTED-SKIP.",
+    f=7,
+)
+rs(
+    "r-exc",
+    "Failure with a valid exception",
+    "A control fails on one bucket, and exceptions.yaml of the pinned rules release has an unexpired entry for this repository, branch, control and resource. Deduced from the code, not run.",
+    "Green: EXCEPTED 1, with the reason and expiry date in the summary.",
+    "pr",
+    "main",
+    "The failure is accepted by the exception and shown as EXCEPTED.",
+)
+rs(
+    "r-expired",
+    "Exception expired",
+    "Same as above, after the expiry date of the entry (valid through that day, UTC). Deduced from the code, not run.",
+    "Red: FAILED again, with a note naming the expiry date. A renewed entry needs a new release of the rules and a new pin here.",
+    "push",
+    "develop",
+    "The entry no longer applies; the failure blocks again.",
+    f=7,
+)
+rs(
+    "r-token",
+    "Read token missing or invalid",
+    "The secret CHECKOV_RULES_READ_TOKEN is not set in this repository or the organization, has expired, or cannot read the rules repository. Deduced from the code, not run.",
+    "Red before any scan: the rules cannot be checked out. Set or renew the read-only token.",
+    "pr",
+    "develop",
+    "The checkout of the private rules repository fails without a valid token.",
+    f=1,
+)
+rs(
+    "r-parse",
+    "A template cannot be parsed",
+    "A file under templates/ is broken YAML or otherwise unreadable for Checkov. Deduced from the code, not run.",
+    "Red with an error (fails closed): an unreadable file cannot hide a failure. No summary counts.",
+    "pr",
+    "develop",
+    "Checkov reports a parsing error; the scan stops with an error.",
+    f=5,
+)
 DATA: dict[str, Any] = {
     "title": "EKS version: GitHub Actions pipelines",
-    "subtitle": "Six workflows: CI, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV and Keep NAT",
-    "asOf": "2026-11-28",
-    "source": ".github/workflows/*.yml and scripts/ (working tree, develop)",
+    "subtitle": "Seven workflows: CI, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV, Keep NAT and the custom rules scan",
+    "asOf": "2026-12-02",
+    "source": ".github/workflows/*.yml and scripts/ (working tree, develop); the rules tool of nubesegura-checkov-custom-rules at v1.2.1 (not read by the page build)",
     "files": files,
     "stages": stages,
     "scenarios": sc,

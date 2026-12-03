@@ -69,9 +69,9 @@ details{background:var(--panel);border:1px solid var(--line);margin-bottom:8px;p
 <script>
 const DATA = {
  "title": "EKS version: GitHub Actions pipelines",
- "subtitle": "Six workflows: CI, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV and Keep NAT",
- "asOf": "2026-11-28",
- "source": ".github/workflows/*.yml and scripts/ (working tree, develop)",
+ "subtitle": "Seven workflows: CI, Deploy DEV, Deploy PROD, the reusable deployment, Destroy DEV, Keep NAT and the custom rules scan",
+ "asOf": "2026-12-02",
+ "source": ".github/workflows/*.yml and scripts/ (working tree, develop); the rules tool of nubesegura-checkov-custom-rules at v1.2.1 (not read by the page build)",
  "files": {
   "ci.yml": {
    "role": "Quality gates: templates, scripts, backend, chart and image. It never touches AWS.",
@@ -121,6 +121,14 @@ const DATA = {
    "role": "Keeps the dev NAT gateway up past 22:00 Panama, or restores the schedule.",
    "triggers": [
     "manual (input keep)"
+   ],
+   "calls": []
+  },
+  "custom-rules-scan.yml": {
+   "role": "Organization custom Checkov rules on templates/: runs the rules tool of the rules repository at v1.2.1. Separate from the deploys: nothing waits for it; it blocks a merge only if it is a required status check.",
+   "triggers": [
+    "pull request to develop or main",
+    "push to develop or main"
    ],
    "calls": []
   }
@@ -972,6 +980,95 @@ const DATA = {
      ],
      "lines": [
       66
+     ]
+    }
+   ]
+  },
+  "r_scan": {
+   "file": "custom-rules-scan.yml",
+   "job": "custom-rules-scan",
+   "name": "Custom rules scan",
+   "meta": "ubuntu-latest, 15 min; runs the rules tool of nubesegura-checkov-custom-rules at v1.2.1 (pinned by commit)",
+   "summary": "Scans templates/ with only the organization custom Checkov controls of the target environment and blocks on a failure without a valid exception. No AWS access; no deploy workflow waits for it.",
+   "tasks": [
+    {
+     "t": "Check out this repository",
+     "do": "Gets this repository into app/, without keeping the credentials.",
+     "steps": [
+      "Check out this repository"
+     ],
+     "lines": [
+      31
+     ]
+    },
+    {
+     "t": "Check out rules (read token)",
+     "do": "Clones the private rules repository at the pinned commit of v1.2.1 with the secret CHECKOV_RULES_READ_TOKEN; a missing or invalid token fails here.",
+     "steps": [
+      "Check out the rules"
+     ],
+     "lines": [
+      37
+     ]
+    },
+    {
+     "t": "Set up Python 3.12",
+     "do": "Python 3.12 with the pip cache of the rules requirements.",
+     "steps": [
+      "Set up Python"
+     ],
+     "lines": [
+      46
+     ]
+    },
+    {
+     "t": "Install Checkov 3.4.12",
+     "do": "pip install of the requirements of the rules repository (Checkov 3.4.12).",
+     "steps": [
+      "Install Checkov"
+     ],
+     "lines": [
+      53
+     ]
+    },
+    {
+     "t": "Resolve the environment",
+     "do": "custom_scan resolve-env: on a pull request the target branch decides, on a push the pushed branch. develop = dev, main = prod. Another branch would use dev with a notice, but these triggers only start on develop and main.",
+     "steps": [
+      "Resolve the environment"
+     ],
+     "lines": [
+      56
+     ]
+    },
+    {
+     "t": "Scan with env controls only",
+     "do": "custom_scan scan runs Checkov on templates/ with only the custom controls of the environment (dev: SC-AWS-S3-001, 003; prod: 001 to 004); built-in checks do not run. 003 and 004 are Terraform only, so here 001 and 002 match the two buckets of storage.yaml. A file Checkov cannot parse stops the scan with an error.",
+     "steps": [
+      "Scan with the custom rules"
+     ],
+     "lines": [
+      79
+     ]
+    },
+    {
+     "t": "Match central exceptions",
+     "do": "A FAILED result, or a REJECTED-SKIP (an inline Checkov skip is not accepted), becomes EXCEPTED only with a valid entry in exceptions.yaml of the rules repository at the pinned commit; an expired entry blocks again.",
+     "steps": [
+      "Scan with the custom rules"
+     ],
+     "lines": [
+      79
+     ]
+    },
+    {
+     "t": "Write summary, give verdict",
+     "do": "Job summary with the rules version, branch, environment and PASSED / FAILED / EXCEPTED / REJECTED-SKIP counts; any FAILED or REJECTED-SKIP left fails the job. No applicable control or no matching resource is green.",
+     "steps": [
+      "Scan with the custom rules"
+     ],
+     "lines": [
+      79
      ]
     }
    ]
@@ -5444,6 +5541,246 @@ const DATA = {
      "note": "The caller account differs from AWS_ACCOUNT_ID.",
      "outcome": "failed",
      "failAt": 2
+    }
+   ]
+  },
+  {
+   "id": "r-pr-dev",
+   "group": "Custom rules scan",
+   "title": "PR to develop: dev controls pass",
+   "desc": "A pull request to develop. The target branch develop maps to dev, so only SC-AWS-S3-001 and SC-AWS-S3-003 run. CI starts at the same time as a separate workflow.",
+   "result": "Green: PASSED 2, FAILED 0 (SC-AWS-S3-001 on the two buckets of storage.yaml; 003 is Terraform only and matches nothing). Same counts as a local run on the develop tree on 2026-12-02.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to develop",
+    "ref": "develop",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "Environment dev; the summary shows PASSED 2, FAILED 0, EXCEPTED 0, REJECTED-SKIP 0."
+    }
+   ]
+  },
+  {
+   "id": "r-push-dev",
+   "group": "Custom rules scan",
+   "title": "Push to develop: dev controls pass",
+   "desc": "The merge of a pull request, or a direct push, to develop. The pushed branch decides: dev. Nothing is deployed: Deploy DEV is manual.",
+   "result": "Green: PASSED 2, FAILED 0. Nothing deployed.",
+   "trigger": {
+    "type": "push",
+    "title": "Push to develop",
+    "ref": "develop",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "Environment dev; PASSED 2, FAILED 0."
+    }
+   ]
+  },
+  {
+   "id": "r-pr-main",
+   "group": "Custom rules scan",
+   "title": "PR to main: prod controls pass",
+   "desc": "A pull request from develop to main. The target branch main maps to prod: SC-AWS-S3-001 to 004 run.",
+   "result": "Green: PASSED 4, FAILED 0 (001 and 002 on the two buckets; 003 and 004 are Terraform only). Same counts as the local run of 2026-12-02.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to main",
+    "ref": "main",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "Environment prod; the summary shows PASSED 4, FAILED 0, EXCEPTED 0, REJECTED-SKIP 0."
+    }
+   ]
+  },
+  {
+   "id": "r-push-main",
+   "group": "Custom rules scan",
+   "title": "Push to main: prod controls pass",
+   "desc": "The merge of develop into main. The same push also starts Deploy PROD and CI; they run in parallel and none of them waits for this scan.",
+   "result": "Green: PASSED 4, FAILED 0. Deploy PROD is not affected by this run, whatever its result.",
+   "trigger": {
+    "type": "push",
+    "title": "Push to main",
+    "ref": "main",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "Environment prod; PASSED 4, FAILED 0."
+    }
+   ]
+  },
+  {
+   "id": "r-fail",
+   "group": "Custom rules scan",
+   "title": "Failed control, no exception",
+   "desc": "Example: a pull request to main turns off versioning on a bucket of storage.yaml. SC-AWS-S3-002 is a prod control, so the same change passes on a pull request to develop. Deduced from the code, not run.",
+   "result": "Red: FAILED 1 with the resource in the blocking table. The merge is blocked only if the check is required in the branch rules of main; after a merge the scan of the push to main is red too, but Deploy PROD still runs.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to main",
+    "ref": "main",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "SC-AWS-S3-002 fails on one bucket and exceptions.yaml has no entry for it.",
+     "outcome": "failed",
+     "failAt": 7
+    }
+   ]
+  },
+  {
+   "id": "r-skip",
+   "group": "Custom rules scan",
+   "title": "Inline skip is rejected",
+   "desc": "A Metadata skip of a custom control is added to a bucket in storage.yaml instead of asking for an exception. Deduced from the code, not run.",
+   "result": "Red: REJECTED-SKIP 1 blocks like a failure. The way out is a reviewed entry in exceptions.yaml of the rules repository and a new pin.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to develop",
+    "ref": "develop",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "The skip is not honoured: the result counts as REJECTED-SKIP.",
+     "outcome": "failed",
+     "failAt": 7
+    }
+   ]
+  },
+  {
+   "id": "r-exc",
+   "group": "Custom rules scan",
+   "title": "Failure with a valid exception",
+   "desc": "A control fails on one bucket, and exceptions.yaml of the pinned rules release has an unexpired entry for this repository, branch, control and resource. Deduced from the code, not run.",
+   "result": "Green: EXCEPTED 1, with the reason and expiry date in the summary.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to main",
+    "ref": "main",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "The failure is accepted by the exception and shown as EXCEPTED."
+    }
+   ]
+  },
+  {
+   "id": "r-expired",
+   "group": "Custom rules scan",
+   "title": "Exception expired",
+   "desc": "Same as above, after the expiry date of the entry (valid through that day, UTC). Deduced from the code, not run.",
+   "result": "Red: FAILED again, with a note naming the expiry date. A renewed entry needs a new release of the rules and a new pin here.",
+   "trigger": {
+    "type": "push",
+    "title": "Push to develop",
+    "ref": "develop",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "The entry no longer applies; the failure blocks again.",
+     "outcome": "failed",
+     "failAt": 7
+    }
+   ]
+  },
+  {
+   "id": "r-token",
+   "group": "Custom rules scan",
+   "title": "Read token missing or invalid",
+   "desc": "The secret CHECKOV_RULES_READ_TOKEN is not set in this repository or the organization, has expired, or cannot read the rules repository. Deduced from the code, not run.",
+   "result": "Red before any scan: the rules cannot be checked out. Set or renew the read-only token.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to develop",
+    "ref": "develop",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "The checkout of the private rules repository fails without a valid token.",
+     "outcome": "failed",
+     "failAt": 1
+    }
+   ]
+  },
+  {
+   "id": "r-parse",
+   "group": "Custom rules scan",
+   "title": "A template cannot be parsed",
+   "desc": "A file under templates/ is broken YAML or otherwise unreadable for Checkov. Deduced from the code, not run.",
+   "result": "Red with an error (fails closed): an unreadable file cannot hide a failure. No summary counts.",
+   "trigger": {
+    "type": "pr",
+    "title": "Pull request to develop",
+    "ref": "develop",
+    "inputs": [],
+    "entry": "custom-rules-scan.yml"
+   },
+   "stages": [
+    {
+     "id": "scan",
+     "stage": "r_scan",
+     "lane": 0,
+     "via": "custom-rules-scan.yml",
+     "note": "Checkov reports a parsing error; the scan stops with an error.",
+     "outcome": "failed",
+     "failAt": 5
     }
    ]
   }
