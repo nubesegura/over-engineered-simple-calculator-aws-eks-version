@@ -444,6 +444,51 @@ stages = {
             ),
         ],
     ),
+    "r_scan": stage(
+        "custom-rules-scan.yml",
+        "custom-rules-scan",
+        "Custom rules scan",
+        "ubuntu-latest, 15 min; runs the rules tool of nubesegura-checkov-custom-rules at v1.2.1 (pinned by commit)",
+        "Scans templates/ with only the organization custom Checkov controls of the target environment and blocks on a failure without a valid exception. No AWS access; no deploy workflow waits for it.",
+        [
+            task(
+                "Check out this repository",
+                "Gets this repository into app/, without keeping the credentials.",
+                "Check out this repository",
+            ),
+            task(
+                "Check out rules (read token)",
+                "Clones the private rules repository at the pinned commit of v1.2.1 with the secret CHECKOV_RULES_READ_TOKEN; a missing or invalid token fails here.",
+                "Check out the rules",
+            ),
+            task("Set up Python 3.12", "Python 3.12 with the pip cache of the rules requirements.", "Set up Python"),
+            task(
+                "Install Checkov 3.4.12",
+                "pip install of the requirements of the rules repository (Checkov 3.4.12).",
+                "Install Checkov",
+            ),
+            task(
+                "Resolve the environment",
+                "custom_scan resolve-env: on a pull request the target branch decides, on a push the pushed branch. develop = dev, main = prod. Another branch would use dev with a notice, but these triggers only start on develop and main.",
+                "Resolve the environment",
+            ),
+            task(
+                "Scan with env controls only",
+                "custom_scan scan runs Checkov on templates/ with only the custom controls of the environment (dev: SC-AWS-S3-001, 003; prod: 001 to 004); built-in checks do not run. 003 and 004 are Terraform only, so here 001 and 002 match the two buckets of storage.yaml. A file Checkov cannot parse stops the scan with an error.",
+                "Scan with the custom rules",
+            ),
+            task(
+                "Match central exceptions",
+                "A FAILED result, or a REJECTED-SKIP (an inline Checkov skip is not accepted), becomes EXCEPTED only with a valid entry in exceptions.yaml of the rules repository at the pinned commit; an expired entry blocks again.",
+                "Scan with the custom rules",
+            ),
+            task(
+                "Write summary, give verdict",
+                "Job summary with the rules version, branch, environment and PASSED / FAILED / EXCEPTED / REJECTED-SKIP counts; any FAILED or REJECTED-SKIP left fails the job. No applicable control or no matching resource is green.",
+                "Scan with the custom rules",
+            ),
+        ],
+    ),
 }
 files = {
     "ci.yml": {
@@ -473,5 +518,9 @@ files = {
     "keep-nat.yml": {
         "role": "Keeps the dev NAT gateway up past 22:00 Panama, or restores the schedule.",
         "triggers": ["manual (input keep)"],
+    },
+    "custom-rules-scan.yml": {
+        "role": "Organization custom Checkov rules on templates/: runs the rules tool of the rules repository at v1.2.1. Separate from the deploys: nothing waits for it; it blocks a merge only if it is a required status check.",
+        "triggers": ["pull request to develop or main", "push to develop or main"],
     },
 }
