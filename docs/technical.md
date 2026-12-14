@@ -91,6 +91,7 @@ Workflows in `.github/workflows/`:
 | `deploy.yml` | called by the two above | The deployment itself |
 | `destroy-dev.yml` | manual dispatch | `Destroy DEV` (plan or destroy) |
 | `keep-nat.yml` | manual dispatch | Writes the SSM parameter `/oecalc/dev/eks/nat-keep-up` |
+| `custom-rules-scan.yml` | pull request and push to `develop` or `main` | Organization custom Checkov rules on `templates/`: runs the rules tool of the private rules repository at v1.2.1 (pinned commit, secret `CHECKOV_RULES_READ_TOKEN`); no deploy waits for it |
 
 Every workflow, job, step and scenario as an interactive pipeline (open in a browser; works offline): [workflows-flow-animation.html](workflows-flow-animation.html).
 

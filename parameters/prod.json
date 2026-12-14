@@ -6,7 +6,7 @@
     "VpcCidr": "10.31.0.0/16",
     "EnableFlowLogs": "true",
     "NatGatewayPerAz": "true",
-    "KeyAdminRoleName": "github-actions-terraform-prod-role",
+    "KeyAdminRoleName": "iamr-useast2-baseline-githubdeploy-org",
     "AutoScalingServiceLinkedRoleExists": "false",
     "KmsDeletionWindowDays": "30",
     "NatSchedulerEnabled": "false",
