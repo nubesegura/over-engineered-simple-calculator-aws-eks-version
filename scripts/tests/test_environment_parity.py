@@ -62,3 +62,17 @@ def test_environment_is_only_read_from_the_env_type_parameter(template: str) -> 
             operands = [left, right]
             if any(isinstance(o, str) and ENV_LITERAL.match(o) for o in operands):
                 assert {"Ref": "EnvType"} in operands, f"{template}: literal compared with something else than EnvType"
+
+
+def test_argocd_unit_sits_between_storage_and_alarms_in_both_environments() -> None:
+    data = json.loads((TEMPLATES / "stacks.json").read_text(encoding="utf-8"))
+    for env, entries in data["environments"].items():
+        units = [e["unit"] for e in entries]
+        assert units[units.index("storage") : units.index("alarms") + 1] == ["storage", "argocd", "alarms"], env
+
+
+def test_argocd_template_renders_the_same_resources_for_both_environments() -> None:
+    """One file for both environments; the capability name and every other name come from parameters only."""
+    body = load_cfn("argocd.yaml")
+    assert set(body["Parameters"]["EnvType"]["AllowedValues"]) == {"dev", "prod"}
+    assert not any(isinstance(n, str) and ENV_LITERAL.match(n) for n in walk(body["Resources"]))

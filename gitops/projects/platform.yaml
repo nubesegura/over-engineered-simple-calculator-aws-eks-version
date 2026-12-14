@@ -1,0 +1,50 @@
+# AppProject "platform": the AWS Load Balancer Controller (public eks-charts repository, pinned) and the operator
+# RBAC of this repository, in the namespace "aws-load-balancer-controller" only. The cluster-wide whitelist is the
+# list of the design (security design review 8.4): controller ClusterRole and ClusterRoleBinding, the two controller
+# CRDs, IngressClass, IngressClassParams and the controller webhook configurations.
+# Placeholders: ${THIS_REPO_URL}, ${CLUSTER_NAME}. The eks-charts repository is public and has no account in its address.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+spec:
+  description: Platform add-ons managed by Argo CD (AWS Load Balancer Controller)
+  sourceRepos:
+    - https://aws.github.io/eks-charts
+    - ${THIS_REPO_URL}
+  destinations:
+    - name: ${CLUSTER_NAME}
+      namespace: aws-load-balancer-controller
+  clusterResourceWhitelist:
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition
+    - group: networking.k8s.io
+      kind: IngressClass
+    - group: elbv2.k8s.aws
+      kind: IngressClassParams
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: policy
+      kind: PodDisruptionBudget
+    - group: rbac.authorization.k8s.io
+      kind: Role
+    - group: rbac.authorization.k8s.io
+      kind: RoleBinding
+    - group: ""
+      kind: Secret
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ServiceAccount
+  # A future node autoscaler (spec 003) is added to this project and to nothing else: its source repository under
+  # sourceRepos, its namespace under destinations and its kinds under the two whitelists. Nothing of it exists yet.

@@ -1,0 +1,5 @@
+# Environment values: dev. No stack value and no account data here.
+envType: dev
+
+controller:
+  replicaCount: 1

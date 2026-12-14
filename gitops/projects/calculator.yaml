@@ -1,0 +1,38 @@
+# AppProject "calculator": the calculator chart of this repository, in the namespace "calculator" only.
+# Namespaced kinds are exactly the kinds chart/templates renders (a test compares the two lists). The only
+# cluster-wide kinds are none: the namespace and its Pod Security labels are created by the register step.
+# Placeholders: ${THIS_REPO_URL}, ${CLUSTER_NAME}.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: calculator
+  namespace: argocd
+spec:
+  description: Calculator release (chart of this repository)
+  sourceRepos:
+    - ${THIS_REPO_URL}
+  destinations:
+    - name: ${CLUSTER_NAME}
+      namespace: calculator
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: autoscaling
+      kind: HorizontalPodAutoscaler
+    - group: batch
+      kind: Job
+    - group: networking.k8s.io
+      kind: Ingress
+    - group: networking.k8s.io
+      kind: NetworkPolicy
+    - group: policy
+      kind: PodDisruptionBudget
+    - group: ""
+      kind: LimitRange
+    - group: ""
+      kind: ResourceQuota
+    - group: ""
+      kind: Service
+    - group: ""
+      kind: ServiceAccount

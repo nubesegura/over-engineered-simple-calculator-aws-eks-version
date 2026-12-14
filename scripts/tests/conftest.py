@@ -2,19 +2,44 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 REPO = SCRIPTS.parent
+GITOPS_TESTS = REPO / "gitops" / "tests"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
+
+
+def gitops_module(name: str) -> ModuleType:
+    """A module of gitops/tests (literals shared with the Argo CD tests), loaded by path so no name can clash."""
+    spec = importlib.util.spec_from_file_location(f"gitops_tests_{name}", GITOPS_TESTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def find_bash() -> str | None:
+    """A POSIX bash. The WSL launcher in System32 is not usable here."""
+    for candidate in (shutil.which("bash"), r"C:\Program Files\Git\bin\bash.exe"):
+        if candidate and "system32" not in candidate.lower() and Path(candidate).exists():
+            return candidate
+    return None
+
+
+BASH = find_bash()
+needs_bash = pytest.mark.skipif(BASH is None, reason="bash is not available")
 
 
 class Reply:

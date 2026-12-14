@@ -13,7 +13,7 @@ from test_templates_m2 import TEMPLATES, as_list, env_parameters, load_cfn, of_t
 
 ENVS = ["dev", "prod"]
 POD_ROLES = {
-    "LbcRole": ("lbc", "kube-system", "aws-load-balancer-controller"),
+    "LbcRole": ("lbc", "aws-load-balancer-controller", "aws-load-balancer-controller"),
     "AutoscalerRole": ("autoscaler", "kube-system", "cluster-autoscaler"),
     "CalcRole": ("calc", "calculator", "calc"),
     "HistoryRole": ("history", "calculator", "history"),
@@ -234,6 +234,18 @@ def test_addons_are_ordered_around_the_node_group(cluster: dict[str, Any]) -> No
 
 
 # ---------------------------------------------------------------- pod identity (task 3.4)
+
+
+def test_controller_identity_lives_in_its_own_namespace_not_kube_system(cluster: dict[str, Any]) -> None:
+    """Spec 002, task I2.4 (design D2 = C): Argo CD gets no write access to kube-system, so the controller leaves it."""
+    lbc = props(cluster, "LbcAssociation")
+    assert (lbc["Namespace"], lbc["ServiceAccount"]) == ("aws-load-balancer-controller", "aws-load-balancer-controller")
+    in_kube_system = {
+        a["Properties"]["ServiceAccount"]
+        for a in of_type(cluster, "AWS::EKS::PodIdentityAssociation").values()
+        if a["Properties"]["Namespace"] == "kube-system"
+    }
+    assert in_kube_system == {"cluster-autoscaler"}  # stays in the add-ons path until spec 003
 
 
 def test_roles_and_associations(cluster: dict[str, Any]) -> None:

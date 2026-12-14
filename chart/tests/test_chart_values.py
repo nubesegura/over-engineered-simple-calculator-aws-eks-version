@@ -178,11 +178,22 @@ def test_files_are_utf8_with_lf() -> None:
             data.decode("utf-8")
 
 
-@pytest.mark.parametrize("template", ["namespace.yaml", "serviceaccounts.yaml", "migrate-networkpolicy.yaml"])
-def test_resources_applied_before_the_release_carry_the_helm_ownership_metadata(template: str) -> None:
-    """The namespace and the service accounts are applied with kubectl before `helm install`: without the Helm
-    ownership annotations the release refuses to adopt them (found by the first real deployment)."""
+def test_namespace_keeps_the_helm_ownership_metadata() -> None:
+    """The namespace is applied with kubectl before `helm install` in the CodeBuild path: without the Helm ownership
+    annotations the release refuses to adopt it."""
+    text = (CHART / "templates" / "namespace.yaml").read_text(encoding="utf-8")
+    assert "meta.helm.sh/release-name: {{ " in text
+    assert "meta.helm.sh/release-namespace: {{ " in text
+
+
+@pytest.mark.parametrize("template", ["migrate-serviceaccount.yaml", "migrate-networkpolicy.yaml", "migrate-job.yaml"])
+def test_migration_templates_are_argocd_presync_hooks_without_helm_ownership(template: str) -> None:
     text = (CHART / "templates" / template).read_text(encoding="utf-8")
-    assert "meta.helm.sh/release-name: {{ " in text, template
-    assert "meta.helm.sh/release-namespace: {{ " in text, template
-    assert "managed-by" in text or "calc.labels" in text, template
+    assert "argocd.argoproj.io/hook: PreSync" in text, template
+    assert "argocd.argoproj.io/hook-delete-policy: BeforeHookCreation" in text, template
+    assert "meta.helm.sh/" not in text, template
+
+
+def test_migrate_values_have_the_job_deadline_and_no_ttl() -> None:
+    migrate = load("values.yaml")["migrate"]
+    assert migrate["activeDeadlineSeconds"] == 100 and "ttlSecondsAfterFinished" not in migrate

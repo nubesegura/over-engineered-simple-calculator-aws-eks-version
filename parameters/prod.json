@@ -35,7 +35,8 @@
     "KubeProxyVersion": "v1.37.0-eksbuild.4",
     "PodIdentityAgentVersion": "v1.3.10-eksbuild.3",
     "MetricsServerVersion": "v0.9.0-eksbuild.11",
-    "WafAclArn": "",
+    "BaselineConnectionParameterName": "/baseline/codeconnections/github-connection-arn",
+    "WafAclParameterName": "/oecalc/prod/waf-web-acl-arn",
     "AllowAutoscalerMinorSkew": "false",
     "Alb5xxThreshold": "5",
     "RdsFreeStorageBytesThreshold": "2147483648",
@@ -43,6 +44,8 @@
     "RdsCpuPercentThreshold": "80",
     "RdsFreeableMemoryBytesThreshold": "134217728",
     "QueueOldestMessageSecondsThreshold": "900",
+    "GitHubOrganization": "nubesegura",
+    "ConfigRepositoryName": "over-engineered-simple-calculator-gitops-prod",
     "WebOrigin": "https://over-engineered-simple-calculator.nube-segura.com"
   },
   "Tags": {

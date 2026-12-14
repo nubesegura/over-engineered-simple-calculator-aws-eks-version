@@ -1,0 +1,54 @@
+# Read access of the Argo CD capability identity to the kinds the projects manage and their children. No Secret.
+# Rendered at deploy time (see gitops/README.md). Placeholder: ${CAPABILITY_ROLE_ARN}, the role of the capability;
+# its access entry puts the identity in the group "eks-access-entry:<role ARN>".
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: oecalc-argocd-read
+rules:
+  - apiGroups: [""]
+    resources: [endpoints, limitranges, namespaces, pods, resourcequotas, serviceaccounts, services]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [get, list, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses, ingresses, networkpolicies]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterrolebindings, clusterroles, rolebindings, roles]
+    verbs: [get, list, watch]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [get, list, watch]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    verbs: [get, list, watch]
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [ingressclassparams, targetgroupbindings]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oecalc-argocd-read
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: oecalc-argocd-read
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: eks-access-entry:${CAPABILITY_ROLE_ARN}

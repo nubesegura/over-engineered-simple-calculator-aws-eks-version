@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -18,6 +17,7 @@ from typing import Any
 
 import pytest
 import yaml
+from conftest import BASH, needs_bash
 from test_templates_m2 import as_list, env_parameters, load_cfn, of_type
 
 REPO = Path(__file__).resolve().parents[2]
@@ -36,9 +36,20 @@ def bastion() -> dict[str, Any]:
 
 
 def role_statements(template: dict[str, Any], role: str) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = [
+        entry["Fn::If"][1] if "Fn::If" in entry else entry for entry in raw_statements(template, role)
+    ]
+    return result
+
+
+def raw_statements(template: dict[str, Any], role: str) -> list[dict[str, Any]]:
     (policy,) = template["Resources"][role]["Properties"]["Policies"]
     result: list[dict[str, Any]] = policy["PolicyDocument"]["Statement"]
     return result
+
+
+def statements_by_sid(template: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {s["Sid"]: s for s in role_statements(template, "DeployRole")}
 
 
 def actions_of(stmts: list[dict[str, Any]]) -> list[str]:
@@ -140,9 +151,9 @@ def test_wildcard_resources_are_only_for_actions_that_need_them(deploy: dict[str
 
 
 def test_ssm_writes_are_limited_to_the_backend_registry_path(deploy: dict[str, Any]) -> None:
-    by_sid = {s["Sid"]: s for s in role_statements(deploy, "DeployRole")}
+    by_sid = statements_by_sid(deploy)
     write = by_sid["PublishBackendRegistration"]
-    assert set(write["Action"]) == {  # exactly what helm_deploy.sh and destroy_registry.sh call, nothing broader
+    assert set(write["Action"]) == {  # exactly what the deploy build and destroy_registry.sh call, nothing broader
         "ssm:PutParameter",
         "ssm:DeleteParameter",
         "ssm:GetParameter",
@@ -153,10 +164,44 @@ def test_ssm_writes_are_limited_to_the_backend_registry_path(deploy: dict[str, A
     certificate = by_sid["ReadSharedCertificateParameter"]
     assert certificate["Action"] == "ssm:GetParameter"
     assert certificate["Resource"]["Fn::Sub"].endswith(":parameter/${Context}/${EnvType}/api-certificate-arn")
-    others = [
-        s for s in role_statements(deploy, "DeployRole") if any(a.startswith("ssm:") for a in as_list(s["Action"]))
-    ]
-    assert {s["Sid"] for s in others} == {"PublishBackendRegistration", "ReadSharedCertificateParameter"}
+    others = [s for s in statements_by_sid(deploy).values() if any(a.startswith("ssm:") for a in as_list(s["Action"]))]
+    assert {s["Sid"] for s in others} == {
+        "PublishBackendRegistration",
+        "ReadSharedCertificateParameter",
+        "ReadBaselineConnectionParameter",
+        "ReadWafAclParameter",
+    }
+
+
+def test_baseline_connection_and_waf_parameters_are_read_only_by_name(deploy: dict[str, Any]) -> None:
+    by_sid = statements_by_sid(deploy)
+    connection = by_sid["ReadBaselineConnectionParameter"]
+    assert connection["Effect"] == "Allow" and connection["Action"] == "ssm:GetParameter"  # String parameter: no KMS
+    assert connection["Resource"]["Fn::Sub"].endswith(":parameter${BaselineConnectionParameterName}")
+    assert "Condition" not in connection
+    waf = by_sid["ReadWafAclParameter"]  # the whole statement sits under Fn::If HasWafAclParameter
+    assert waf["Effect"] == "Allow" and waf["Action"] == "ssm:GetParameter"
+    assert waf["Resource"]["Fn::Sub"].endswith(":parameter${WafAclParameterName}")
+    (conditional,) = [e for e in raw_statements(deploy, "DeployRole") if "Fn::If" in e]
+    assert conditional["Fn::If"][0] == "HasWafAclParameter" and conditional["Fn::If"][2] == {"Ref": "AWS::NoValue"}
+
+
+def test_parameter_name_inputs_are_ssm_paths_and_the_waf_one_is_optional(deploy: dict[str, Any]) -> None:
+    params = deploy["Parameters"]
+    connection, waf = params["BaselineConnectionParameterName"], params["WafAclParameterName"]
+    assert "Default" not in connection and connection["AllowedPattern"].startswith("^/")
+    assert (
+        waf["Default"] == "" and re.fullmatch(waf["AllowedPattern"], "") and re.fullmatch(waf["AllowedPattern"], "/a/b")
+    )
+    assert not re.fullmatch(waf["AllowedPattern"], "a/b") and not re.fullmatch(connection["AllowedPattern"], "")
+    assert deploy["Conditions"]["HasWafAclParameter"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "WafAclParameterName"}, ""]}]
+    }
+
+
+def test_build_timeout_covers_one_status_build() -> None:
+    # status --app calculator: 15 min sync wait + 5 min address wait + overhead fits in 30 minutes
+    assert load_cfn("deploy.yaml")["Resources"]["DeployProject"]["Properties"]["TimeoutInMinutes"] == 30
 
 
 def test_source_read_is_limited_to_this_repository_and_environment_prefix(deploy: dict[str, Any]) -> None:
@@ -248,18 +293,6 @@ def test_deploy_stack_is_always_deployed_and_bastion_only_when_enabled() -> None
 
 
 # ---------------------------------------------------------------- buildspec commands (task 3.5)
-
-
-def find_bash() -> str | None:
-    """A POSIX bash. The WSL launcher in System32 is not usable here."""
-    for candidate in (shutil.which("bash"), r"C:\Program Files\Git\bin\bash.exe"):
-        if candidate and "system32" not in candidate.lower() and Path(candidate).exists():
-            return candidate
-    return None
-
-
-BASH = find_bash()
-needs_bash = pytest.mark.skipif(BASH is None, reason="bash is not available")
 
 
 def buildspec() -> dict[str, Any]:
@@ -375,38 +408,6 @@ def test_malformed_checksum_is_refused_before_any_download(sandbox: Sandbox, dig
     sandbox.archive({"scripts/helm_addons.sh": "echo ok\n"})
     result = sandbox.run(verify_script(), DEPLOY_COMMAND="addons", SOURCE_SHA256=digest)
     assert result.returncode != 0
-    assert sandbox.aws_calls() == []
-
-
-@needs_bash
-@pytest.mark.parametrize(
-    ("command", "script"),
-    [
-        ("addons", "scripts/helm_addons.sh"),
-        ("deploy", "scripts/helm_deploy.sh"),
-        ("uninstall", "scripts/helm_uninstall.sh"),
-    ],
-)
-def test_each_command_runs_its_script_from_the_verified_copy(sandbox: Sandbox, command: str, script: str) -> None:
-    sandbox.verified.mkdir()
-    target = sandbox.verified / script
-    target.parent.mkdir(parents=True)
-    target.write_text('echo "ran ${0} in $(basename "$PWD") with $(basename "$KUBECONFIG")"\n', encoding="utf-8")
-    result = sandbox.run(dispatch_script(), DEPLOY_COMMAND=command)
-    assert result.returncode == 0, result.stderr
-    assert f"ran {script} in verified" in result.stdout
-    assert any(
-        call.startswith("eks update-kubeconfig --name eksc-test --region us-east-2") for call in sandbox.aws_calls()
-    )
-
-
-@needs_bash
-def test_a_script_missing_from_the_archive_and_an_unknown_command_fail(sandbox: Sandbox) -> None:
-    sandbox.verified.mkdir()
-    missing = sandbox.run(dispatch_script(), DEPLOY_COMMAND="deploy")
-    assert missing.returncode != 0 and "not part of the verified source archive" in missing.stderr
-    unknown = sandbox.run(dispatch_script(), DEPLOY_COMMAND="shell")
-    assert unknown.returncode != 0
     assert sandbox.aws_calls() == []
 
 

@@ -1,0 +1,44 @@
+# Managed notifications of the Argo CD capability: failed syncs and degraded health go to the default EventBridge bus
+# as events with source "oecalc.eks.argocd" and detail-type "Argo CD Application Notification". The detail carries the
+# fields "application" and "state"; the rule of templates/argocd.yaml matches that contract and a test compares both
+# sides (gitops/tests/event_contract.py). The capability role may only publish under that source.
+# The service keys and the label follow the capability documentation as read for the design (security design review
+# 8.8, 8.10); the real behavior is verified at D2.3. No account, key, address or identifier is in this file.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-notifications-cm
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: argocd
+data:
+  service.eventbridge: |
+    eventBusName: default
+    source: oecalc.eks.argocd
+  template.oecalc-on-sync-failed: |
+    message: "Application {{.app.metadata.name}}: sync Failed"
+    eventbridge:
+      detailType: Argo CD Application Notification
+      detail: '{"application": "{{.app.metadata.name}}", "state": "Failed"}'
+  template.oecalc-on-health-degraded: |
+    message: "Application {{.app.metadata.name}}: health Degraded"
+    eventbridge:
+      detailType: Argo CD Application Notification
+      detail: '{"application": "{{.app.metadata.name}}", "state": "Degraded"}'
+  trigger.on-sync-failed: |
+    - when: app.status.operationState != nil and app.status.operationState.phase in ['Error', 'Failed']
+      oncePer: join(app.status.sync.revisions, ',')
+      send: [oecalc-on-sync-failed]
+  trigger.on-health-degraded: |
+    - when: app.status.health.status == 'Degraded'
+      oncePer: join(app.status.sync.revisions, ',')
+      send: [oecalc-on-health-degraded]
+  defaultTriggers: |
+    - on-sync-failed
+    - on-health-degraded
+  subscriptions: |
+    - recipients:
+        - eventbridge:default
+      triggers:
+        - on-sync-failed
+        - on-health-degraded

@@ -1,0 +1,60 @@
+# Values of the root chart, identical for every environment; values-dev.yaml and values-prod.yaml hold the rest.
+# The root is registered by the `register` step as Application "root-eks-<env>" in project "root". It reads this file,
+# the environment file and eks/<env>/values.yaml of the configuration repository (the `release` block below), and
+# receives the deploy-time values as Helm parameters of that Application. Nothing in this repository holds a stack
+# value; the render stops, naming the key, when one is missing.
+
+# "dev" or "prod"; set in values-<env>.yaml
+envType: ""
+
+region: us-east-2
+
+# Deploy-time parameters of the root Application, never in Git
+repoUrl: ""      # this repository, as the CodeConnections address of the account
+clusterName: ""  # name of the cluster Secret (the destination of every application)
+vpcId: ""        # VPC of the cluster, for the controller (the pods cannot read it from the instance metadata)
+
+# Recorded by the pipeline in eks/<env>/values.yaml of the configuration repository (and only there)
+release:
+  imageDigest: ""        # sha256:<64 hex>
+  chartRevision: ""      # full commit of this repository whose chart is deployed (40 hex)
+  controllerVersion: ""  # exact version of the AWS Load Balancer Controller chart, no range
+
+# Mandatory tags (constitution section 3) of the controller's resources; env-type comes from envType
+tags:
+  team-owner: nube-segura
+  project-name: over-engineered-calculator
+  app-name: calc-api
+  repo-name: over-engineered-simple-calculator-aws-eks-version
+
+controller:
+  chartRepository: https://aws.github.io/eks-charts
+  replicaCount: 1  # per environment in values-<env>.yaml
+
+# Stack values of the calculator release. The register step (scripts/argocd_register.sh) sets
+# them as parameters (stack.<name>=<value>); the keys marked optional may stay empty, the others may not.
+stack:
+  image:
+    repository: ""
+  app:
+    alertsTopicArn: ""
+    appSecretArn: ""
+    masterSecretArn: ""
+    dbHost: ""
+    dbInstanceHost: ""
+    dbName: ""
+    allowedOrigin: ""
+  cursor:
+    secretArn: ""
+  ingress:
+    certificateArn: ""
+    securityGroupId: ""
+    wafAclArn: ""        # optional here; the chart refuses an empty value in prod
+    accessLogs:
+      bucket: ""         # optional
+  auth:
+    userPoolId: ""
+    appClientId: ""
+  ingest:
+    queueUrl: ""
+    bucketName: ""

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_helm_deploy import BASH, REPO, needs_bash
+from conftest import BASH, REPO, needs_bash
 
 SCRIPT = REPO / "scripts" / "destroy_registry.sh"
 FAKE_AWS = r"""#!/usr/bin/env bash

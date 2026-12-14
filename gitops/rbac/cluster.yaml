@@ -1,0 +1,100 @@
+# Cluster-wide write access of the Argo CD capability identity, the residual of gap G23 (security design review 8.11):
+# Kubernetes cannot limit "create" by name, so the create rules name no object; every other write is limited to the
+# objects of the AWS Load Balancer Controller and of the operator RBAC (chart-addons/operator-rbac.yaml) by name.
+# The controller object names assume that the release sets fullnameOverride to "aws-load-balancer-controller".
+# No "escalate": creating or changing a ClusterRole is allowed only because this role itself holds every permission of
+# the controller ClusterRole and of the operator ClusterRole (the last block of rules, copied from chart 3.6.0 and
+# checked by gitops/tests/test_rbac.py); "bind" is limited to those two ClusterRoles by name.
+# No rule names kube-system; the accepted cluster-wide controller rules (G23) also reach it. Placeholder: ${CAPABILITY_ROLE_ARN}.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: oecalc-argocd-cluster
+rules:
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterrolebindings, clusterroles]
+    verbs: [create]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    verbs: [create]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses]
+    verbs: [create]
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [ingressclassparams]
+    verbs: [create]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    verbs: [create]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [aws-load-balancer-controller-role, calc-operator-nodes-readonly]
+    verbs: [bind, delete, patch, update]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterrolebindings]
+    resourceNames: [aws-load-balancer-controller-rolebinding, calc-operator-nodes-readonly]
+    verbs: [delete, patch, update]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    resourceNames: [ingressclassparams.elbv2.k8s.aws, targetgroupbindings.elbv2.k8s.aws]
+    verbs: [delete, patch, update]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses]
+    resourceNames: [alb]
+    verbs: [delete, patch, update]
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [ingressclassparams]
+    resourceNames: [alb]
+    verbs: [delete, patch, update]
+  - apiGroups: [admissionregistration.k8s.io]
+    resources: [mutatingwebhookconfigurations, validatingwebhookconfigurations]
+    resourceNames: [aws-load-balancer-webhook]
+    verbs: [delete, patch, update]
+  # Permissions of the controller ClusterRole (chart 3.6.0) and of calc-operator-nodes-readonly, held so that
+  # the ClusterRoles can be written without "escalate"
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [targetgroupbindings]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [ingressclassparams]
+    verbs: [get, list, watch]
+  - apiGroups: [elbv2.k8s.aws]
+    resources: [targetgroupbindings/status]
+    verbs: [patch, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+  - apiGroups: [""]
+    resources: [namespaces, nodes, pods]
+    verbs: [get, list, watch]
+  - apiGroups: [""]
+    resources: [services]
+    verbs: [get, list, patch, update, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingressclasses]
+    verbs: [get, list, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [get, list, patch, update, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses/status]
+    verbs: [get, patch, update]
+  - apiGroups: [metrics.k8s.io]
+    resources: [nodes, pods]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: oecalc-argocd-cluster
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: oecalc-argocd-cluster
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: eks-access-entry:${CAPABILITY_ROLE_ARN}

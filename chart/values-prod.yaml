@@ -19,7 +19,7 @@ resourceProfiles:
   history:
     limits: {cpu: 500m, memory: 384Mi}
 
-# Regional web ACL attached to the load balancer; the deployment script sets the ARN (WafAclArn parameter)
+# Regional web ACL attached to the load balancer; the registration reads its ARN in CodeBuild from the SSM parameter named by WafAclParameterName
 ingress:
   wafRequired: true
   wafAclArn: ""

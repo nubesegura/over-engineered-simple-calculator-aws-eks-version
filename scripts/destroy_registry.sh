@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Removes the load balancer registration that scripts/helm_deploy.sh publishes for the shared edge:
+# Removes the load balancer registration that scripts/argocd_status.sh publishes for the shared edge:
 #   /<context>/<env>/api-backends/eks/dns-name and /<context>/<env>/api-backends/eks/hosted-zone-id
 # A parameter that is already absent is not an error (the destroy can be repeated). Run it before the stacks are
 # deleted, once the load balancer is gone (task 7.1 moves it into the uninstall flow of the deployment project).

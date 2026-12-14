@@ -1,0 +1,46 @@
+# Write access in the namespace "aws-load-balancer-controller": the namespaced kinds of AppProject platform.
+# The controller chart renders a leader-election Role and RoleBinding. Kubernetes lets an identity create a Role only
+# if it holds the permissions itself, so the last three rules are what that Role grants (configmaps, leases, events)
+# and replace bind and escalate. Keep them equal to the Role rendered by the pinned chart version.
+# Placeholder: ${CAPABILITY_ROLE_ARN}.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oecalc-argocd-platform
+  namespace: aws-load-balancer-controller
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [""]
+    resources: [secrets, serviceaccounts, services]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings, roles]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [create, get, patch, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create, get, patch, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oecalc-argocd-platform
+  namespace: aws-load-balancer-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oecalc-argocd-platform
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: eks-access-entry:${CAPABILITY_ROLE_ARN}

@@ -1,0 +1,13 @@
+# AppProject "default", locked: no source, no destination, no kind. Applying it replaces the permissive project
+# that Argo CD creates, so an Application that names no project cannot deploy anything.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: argocd
+spec:
+  description: Locked; every application belongs to an explicit project
+  sourceRepos: []
+  destinations: []
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist: []

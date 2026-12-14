@@ -1,4 +1,5 @@
-"""Tests of scripts/helm_addons.sh (task 3.7): a fake `helm` records the calls, nothing touches a cluster.
+"""Tests of scripts/helm_addons.sh (task 3.7, reduced to the Cluster Autoscaler by spec 002 I5.2): a fake `helm` records
+the calls, nothing touches a cluster.
 
 The chart render test needs a real `helm` and network access to the chart repositories; it is skipped otherwise.
 """
@@ -15,6 +16,7 @@ from typing import Any
 
 import pytest
 import yaml
+from conftest import BASH, needs_bash
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "helm_addons.sh"
@@ -25,16 +27,6 @@ FAKE_ARCHIVE = b"fake chart archive\n"
 FAKE_SHA256 = hashlib.sha256(FAKE_ARCHIVE).hexdigest()
 MANDATORY_TAG_KEYS = ["team-owner", "project-name", "app-name", "repo-name", "env-type"]
 
-
-def find_bash() -> str | None:
-    for candidate in (shutil.which("bash"), r"C:\Program Files\Git\bin\bash.exe"):
-        if candidate and "system32" not in candidate.lower() and Path(candidate).exists():
-            return candidate
-    return None
-
-
-BASH = find_bash()
-needs_bash = pytest.mark.skipif(BASH is None, reason="bash is not available")
 
 FAKE_HELM = r"""#!/usr/bin/env bash
 echo "$*" >> "$HELM_LOG"
@@ -107,7 +99,6 @@ def run_script(tmp_path: Path) -> Any:
             "PATH": f"{bin_dir.as_posix()}{os.pathsep}{os.environ['PATH']}",
             "HELM_LOG": log.as_posix(),
             "KUBECTL_LOG": kubectl_log.as_posix(),
-            "LBC_CHART_SHA256": FAKE_SHA256,
             "CA_CHART_SHA256": FAKE_SHA256,
         }
         for key, value in overrides.items():
@@ -124,70 +115,52 @@ def run_script(tmp_path: Path) -> Any:
 
 
 @needs_bash
-def test_installs_the_load_balancer_controller_first_then_the_autoscaler_atomically(run_script: Any) -> None:
+def test_installs_only_the_autoscaler_atomically(run_script: Any) -> None:
     run = run_script()
     assert run.ok, run.result.stderr
-    assert run.verbs() == [
-        "pull aws-load-balancer-controller",
-        "upgrade --install",
-        "pull cluster-autoscaler",
-        "upgrade --install",
-    ]
-    _, lbc, _, autoscaler = run.calls
-    for call, release in ((lbc, "aws-load-balancer-controller"), (autoscaler, "cluster-autoscaler")):
-        assert f"--install {release} " in call
-        assert "--atomic" in call
-        assert "--namespace kube-system" in call
-        assert re.search(r"--timeout \d+m", call)
-        assert f"{release}-" in call and call.split()[3].endswith(".tgz")
+    assert run.verbs() == ["pull cluster-autoscaler", "upgrade --install"]
+    _, autoscaler = run.calls
+    assert "--install cluster-autoscaler " in autoscaler
+    assert "--atomic" in autoscaler and "--namespace kube-system" in autoscaler
+    assert re.search(r"--timeout \d+m", autoscaler)
+    assert "cluster-autoscaler-" in autoscaler and autoscaler.split()[3].endswith(".tgz")
 
 
 @needs_bash
-def test_chart_versions_are_pinned_and_pulled_by_version(run_script: Any) -> None:
+def test_no_controller_resource_is_touched(run_script: Any) -> None:
     run = run_script()
-    pull_lbc, _, pull_ca, _ = run.calls
-    assert "--version 3.6.0" in pull_lbc and "--repo https://aws.github.io/eks-charts" in pull_lbc
+    assert not any("aws-load-balancer-controller" in call for call in run.calls)
+    assert not any(call.startswith(("apply", "delete", "create")) for call in run.kubectl)
+    assert "operator-rbac" not in SCRIPT.read_text(encoding="utf-8").replace("owns the calculator", "")
+    assert "LBC_" not in SCRIPT.read_text(encoding="utf-8")
+
+
+@needs_bash
+def test_the_script_is_marked_as_the_temporary_exception() -> None:
+    header = "\n".join(SCRIPT.read_text(encoding="utf-8").splitlines()[:8])
+    assert "TEMPORARY EXCEPTION" in header and "IB-07" in header and "spec 003" in header
+
+
+@needs_bash
+def test_chart_version_is_pinned_and_pulled_by_version(run_script: Any) -> None:
+    pull_ca = run_script().calls[0]
     assert "--version 9.59.0" in pull_ca and "--repo https://kubernetes.github.io/autoscaler" in pull_ca
     text = SCRIPT.read_text(encoding="utf-8")
-    assert re.search(r'^LBC_CHART_VERSION="\d+\.\d+\.\d+"$', text, flags=re.M)
     assert re.search(r'^CA_CHART_VERSION="\d+\.\d+\.\d+"$', text, flags=re.M)
     assert "latest" not in text.lower()
-    for name in ("LBC", "CA"):
-        assert re.search(rf'^{name}_CHART_SHA256="\$\{{{name}_CHART_SHA256:-[0-9a-f]{{64}}\}}"$', text, flags=re.M)
+    assert re.search(r'^CA_CHART_SHA256="\$\{CA_CHART_SHA256:-[0-9a-f]{64}\}"$', text, flags=re.M)
 
 
 @needs_bash
-def test_values_files_and_stack_values_reach_the_controller(run_script: Any) -> None:
-    run = run_script()
-    _, lbc, _, autoscaler = run.calls
-    assert "aws-load-balancer-controller.values.yaml" in lbc and "cluster-autoscaler.values.yaml" in autoscaler
-    assert "--set-string clusterName=eksc-useast2-oecalc-dev" in lbc
-    assert "--set-string region=us-east-2" in lbc
-    assert "--set-string vpcId=vpc-0123456789abcdef0" in lbc
-    assert "--set replicaCount=1" in lbc
+def test_values_file_and_stack_values_reach_the_autoscaler(run_script: Any) -> None:
+    autoscaler = run_script().calls[1]
+    assert "cluster-autoscaler.values.yaml" in autoscaler
     assert "--set-string autoDiscovery.clusterName=eksc-useast2-oecalc-dev" in autoscaler
     assert "--set-string awsRegion=us-east-2" in autoscaler
 
 
 @needs_bash
-def test_the_five_mandatory_tags_are_default_tags_of_the_controller(run_script: Any) -> None:
-    lbc = run_script(ENV_TYPE="dev").calls[1]
-    for key in MANDATORY_TAG_KEYS:
-        assert f"--set-string defaultTags.{key}=" in lbc
-    assert "defaultTags.env-type=dev" in lbc
-    assert "defaultTags.repo-name=over-engineered-simple-calculator-aws-eks-version" in lbc
-
-
-@needs_bash
-def test_prod_runs_two_controller_replicas(run_script: Any) -> None:
-    lbc = run_script(ENV_TYPE="prod").calls[1]
-    assert "--set replicaCount=2" in lbc and "defaultTags.env-type=prod" in lbc
-
-
-@needs_bash
-@pytest.mark.parametrize(
-    "missing", ["CLUSTER_NAME", "VPC_ID", "KUBERNETES_VERSION", "ENV_TYPE", "TAG_REPO_NAME", "AWS_REGION"]
-)
+@pytest.mark.parametrize("missing", ["CLUSTER_NAME", "KUBERNETES_VERSION", "ENV_TYPE", "AWS_REGION"])
 def test_missing_environment_stops_before_any_helm_call(run_script: Any, missing: str) -> None:
     run = run_script(**{missing: None, "AWS_DEFAULT_REGION": None})
     assert not run.ok
@@ -199,15 +172,15 @@ def test_missing_environment_stops_before_any_helm_call(run_script: Any, missing
 def test_default_region_variable_is_accepted(run_script: Any) -> None:
     run = run_script(AWS_REGION=None, AWS_DEFAULT_REGION="us-east-2")
     assert run.ok, run.result.stderr
-    assert "--set-string region=us-east-2" in run.calls[1]
+    assert "--set-string awsRegion=us-east-2" in run.calls[1]
 
 
 @needs_bash
 def test_changed_chart_archive_fails_before_installing(run_script: Any) -> None:
-    run = run_script(LBC_CHART_SHA256="0" * 64)
+    run = run_script(CA_CHART_SHA256="0" * 64)
     assert not run.ok
     assert "checksum" in run.result.stderr
-    assert run.verbs() == ["pull aws-load-balancer-controller"]
+    assert run.verbs() == ["pull cluster-autoscaler"]
 
 
 @needs_bash
@@ -217,15 +190,15 @@ def test_autoscaler_of_another_minor_is_skipped_with_a_notice_unless_the_owner_a
     other = "1.99"
     skipped = run_script(KUBERNETES_VERSION=other)
     assert skipped.ok, skipped.result.stderr
-    assert skipped.verbs() == ["pull aws-load-balancer-controller", "upgrade --install"]
+    assert skipped.calls == []
     assert "NOTICE: Cluster Autoscaler" in skipped.result.stdout and "task 6.2" in skipped.result.stdout
     assert "cluster-autoscaler PENDING" in skipped.result.stdout
     accepted = run_script(KUBERNETES_VERSION=other, ALLOW_AUTOSCALER_MINOR_SKEW="true")
     assert accepted.ok and "minor skew accepted" in accepted.result.stdout
-    assert len(accepted.calls) == 4
+    assert len(accepted.calls) == 2
     matching = run_script(KUBERNETES_VERSION=f"{tag_minor.group(1)}.4")
     assert matching.ok and "WARNING" not in matching.result.stdout and "NOTICE" not in matching.result.stdout
-    assert len(matching.calls) == 4
+    assert len(matching.calls) == 2
 
 
 @needs_bash
@@ -233,7 +206,7 @@ def test_prod_fails_before_installing_anything_when_the_autoscaler_would_be_skip
     failed = run_script(ENV_TYPE="prod", KUBERNETES_VERSION="1.99")
     assert not failed.ok
     assert "environment is prod" in failed.result.stderr and "Nothing was installed" in failed.result.stderr
-    assert failed.calls == [] and failed.kubectl == []  # no pull, no install, no RBAC
+    assert failed.calls == [] and failed.kubectl == []
     assert "NOTICE" not in failed.result.stdout
     explicit_false = run_script(ENV_TYPE="prod", KUBERNETES_VERSION="1.99", ALLOW_AUTOSCALER_MINOR_SKEW="false")
     assert not explicit_false.ok and explicit_false.calls == []
@@ -243,18 +216,7 @@ def test_prod_fails_before_installing_anything_when_the_autoscaler_would_be_skip
     tag_minor = re.search(r"tag: v(\d+\.\d+)", CA_VALUES.read_text(encoding="utf-8"))
     assert tag_minor is not None
     matching = run_script(ENV_TYPE="prod", KUBERNETES_VERSION=tag_minor.group(1))
-    assert matching.ok and len(matching.calls) == 4
-
-
-@needs_bash
-def test_operator_rbac_is_applied_after_the_controller_and_only_when_the_cluster_answers(run_script: Any) -> None:
-    run = run_script()
-    assert run.kubectl[0] == "get --raw=/readyz"
-    assert run.kubectl[1].startswith("apply -f ") and run.kubectl[1].endswith("/operator-rbac.yaml")
-    down = run_script(FAKE_KUBECTL_DOWN="1")
-    assert down.ok and not any(c.startswith("apply") for c in down.kubectl)
-    assert "operator-rbac.yaml not applied" in down.result.stdout
-    assert down.verbs()[-1] == "upgrade --install"  # the autoscaler is still installed
+    assert matching.ok and len(matching.calls) == 2
 
 
 def test_operator_rbac_manifest_is_read_only_for_nodes_and_metrics_and_bound_to_the_bastion_group() -> None:
@@ -358,7 +320,7 @@ def pinned_charts(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
     text = SCRIPT.read_text(encoding="utf-8")
     charts: dict[str, Path] = {}
     folder = tmp_path_factory.mktemp("charts")
-    for prefix, name in (("LBC", "aws-load-balancer-controller"), ("CA", "cluster-autoscaler")):
+    for prefix, name in (("CA", "cluster-autoscaler"),):
         repo = re.search(rf'^{prefix}_CHART_REPO="([^"]+)"', text, flags=re.M)
         version = re.search(rf'^{prefix}_CHART_VERSION="([^"]+)"', text, flags=re.M)
         digest = re.search(rf"{prefix}_CHART_SHA256:-([0-9a-f]{{64}})", text)
@@ -387,28 +349,6 @@ def render(chart: Path, values: Path, *sets: str) -> list[dict[str, Any]]:
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     return [d for d in yaml.safe_load_all(result.stdout) if d]
-
-
-def test_load_balancer_controller_renders_with_the_values(pinned_charts: dict[str, Path]) -> None:
-    docs = render(
-        pinned_charts["aws-load-balancer-controller"],
-        LBC_VALUES,
-        "clusterName=c",
-        "region=us-east-2",
-        "vpcId=vpc-1",
-        *[f"defaultTags.{key}=v" for key in MANDATORY_TAG_KEYS],
-    )
-    (deployment,) = [d for d in docs if d["kind"] == "Deployment"]
-    pod = deployment["spec"]["template"]["spec"]
-    assert pod["serviceAccountName"] == "aws-load-balancer-controller"
-    args = pod["containers"][0]["args"]
-    assert "--cluster-name=c" in args and "--aws-region=us-east-2" in args and "--aws-vpc-id=vpc-1" in args
-    (tags,) = [a for a in args if a.startswith("--default-tags=")]
-    assert sorted(item.split("=")[0] for item in tags.removeprefix("--default-tags=").split(",")) == sorted(
-        MANDATORY_TAG_KEYS
-    )
-    (account,) = [d for d in docs if d["kind"] == "ServiceAccount"]
-    assert not account["metadata"].get("annotations")
 
 
 def test_autoscaler_renders_with_the_values(pinned_charts: dict[str, Path]) -> None:

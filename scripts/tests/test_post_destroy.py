@@ -18,6 +18,8 @@ CLUSTER_ARN = f"arn:aws:eks:us-east-2:{ACCT}:cluster/eksc-useast2-oecalc-dev"
 ALB_ARN = f"arn:aws:elasticloadbalancing:us-east-2:{ACCT}:loadbalancer/app/k8s-x/abc"
 KEY_ARN = f"arn:aws:kms:us-east-2:{ACCT}:key/1111"
 TOPIC_ARN = f"arn:aws:sns:us-east-2:{ACCT}:sns-useast2-oecalc-eks-alerts-dev"
+CONNECTION_ARN = f"arn:aws:codeconnections:us-east-2:{ACCT}:connection/00000000-0000-0000-0000-000000000000"
+CAPABILITY_ROLE = "iamr-useast2-oecalc-eks-argocd-dev"
 
 
 class Account:
@@ -37,6 +39,16 @@ class Account:
             "logs describe-log-groups": {"logGroups": []},
             "logs list-tags-for-resource": {"tags": {}},
             "ssm get-parameters-by-path": {"Parameters": []},
+            "events list-rules": {"Rules": []},
+            "sqs list-queues": {},
+            "cloudwatch describe-alarms": {"MetricAlarms": []},
+            "eks list-clusters": {"clusters": []},
+            "eks list-capabilities": {"capabilities": []},
+            "eks list-access-entries": {"accessEntries": []},
+            "sso-admin list-instances": {"Instances": []},
+            "sso-admin list-applications": {"Applications": []},
+            "ssm get-parameter": {"Parameter": {"Value": CONNECTION_ARN}},
+            "codeconnections get-connection": {"Connection": {"ConnectionStatus": "AVAILABLE"}},
         }
 
     def __call__(self, args: list[str]) -> Reply | Any:
@@ -60,8 +72,12 @@ def args(**extra: Any) -> argparse.Namespace:
     return argparse.Namespace(**{**base, **extra})
 
 
-def run_main(*extra: str) -> int:
-    return int(check.main(["--repo-name", REPO_NAME, "--env", "dev", *extra]))
+COMPLETE = ("--idc-region", "us-east-2", "--connection-parameter", "/baseline/connection")
+
+
+def run_main(*extra: str, complete: bool = True) -> int:
+    """Run the check; by default with every input given, so that no check is skipped for an empty input."""
+    return int(check.main(["--repo-name", REPO_NAME, "--env", "dev", *(COMPLETE if complete else ()), *extra]))
 
 
 def test_an_empty_environment_is_clean(account: Account, capsys: pytest.CaptureFixture[str]) -> None:
@@ -74,7 +90,7 @@ def test_tombstones_and_pending_key_do_not_count(account: Account, capsys: pytes
     assert run_main() == 0
     out = capsys.readouterr().out
     assert "Tombstones already gone (not an error; the tag index keeps them for a while): 3" in out
-    assert "Expected residues (not an error): 1" in out
+    assert "Expected residues (not an error): 2" in out
     assert "PendingDeletion" in out
 
 
@@ -229,8 +245,9 @@ def test_a_check_without_permission_is_reported_as_skipped(
     account: Account, capsys: pytest.CaptureFixture[str]
 ) -> None:
     account.responses["scheduler list-schedules"] = Reply(returncode=254, stderr="AccessDeniedException")
-    assert run_main() == 0
-    assert "SKIPPED (no permission, not verified): scheduler" in capsys.readouterr().out
+    assert run_main() == 3
+    out = capsys.readouterr().out
+    assert "SKIPPED (not verified): scheduler" in out and "INCOMPLETE" in out
 
 
 def test_a_failing_read_gives_exit_code_2(account: Account, capsys: pytest.CaptureFixture[str]) -> None:
@@ -329,6 +346,22 @@ def test_final_step_runs_the_leftover_check_with_the_repository_name(workflow: d
     assert final["if"] == "${{ inputs.mode == 'destroy' }}"
     assert 'scripts/post_destroy_check.py --repo-name "$REPO_NAME" --env dev' in final["run"]
     assert final["env"]["REPO_NAME"] == "${{ github.event.repository.name }}"
+
+
+def test_inputs_of_the_leftover_check_are_validated_before_anything_is_deleted(workflow: dict[Any, Any]) -> None:
+    named = steps(workflow)
+    order = list(named)
+    validate = named["Validate environment configuration"]
+    assert order.index(validate["name"]) < order.index("Destroy (CloudFormation)")
+    assert validate["env"]["ARGOCD_IDC_REGION"] == "${{ vars.ARGOCD_IDC_REGION }}"
+    assert "ARGOCD_IDC_REGION' is not set" in validate["run"]
+    assert "BaselineConnectionParameterName' is empty" in validate["run"]
+    assert '"$MODE" = "destroy"' in validate["run"]
+
+
+def test_the_post_destroy_step_states_that_exit_3_is_incomplete(workflow: dict[Any, Any]) -> None:
+    final = list(steps(workflow).values())[-1]
+    assert "INCOMPLETE (exit 3)" in final["run"]
 
 
 def test_workflow_shares_the_deploy_concurrency_group_and_pins_actions_by_sha(workflow: dict[Any, Any]) -> None:
@@ -467,3 +500,126 @@ def test_the_proxy_log_group_is_reported_only_while_it_exists(
     assert f"log group: {name}" in capsys.readouterr().out
     account.responses["logs describe-log-groups"] = {"logGroups": []}
     assert run_main() == 0
+
+
+# ---------------------------------------------------------------- spec 002 (I6.3): what the capability leaves
+def test_the_capability_resources_are_reported_by_their_name_patterns(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account.responses["eks list-clusters"] = {"clusters": ["eksc-useast2-oecalc-dev", "eksc-useast2-other-dev"]}
+    account.responses["eks list-capabilities"] = {
+        "capabilities": [{"capabilityName": "ekscp-useast2-oecalc-argocd-dev"}]
+    }
+    account.responses["eks list-access-entries"] = {
+        "accessEntries": [
+            f"arn:aws:iam::{ACCT}:role/{CAPABILITY_ROLE}",
+            f"arn:aws:iam::{ACCT}:role/another-role",
+        ]
+    }
+    account.responses["iam list-roles"] = {"Roles": [{"RoleName": CAPABILITY_ROLE}]}
+    account.responses["events list-rules"] = {
+        "Rules": [{"Name": "evr-useast2-oecalc-eks-argocd-sync-dev"}, {"Name": "evr-useast2-oecalc-eks-other-dev"}]
+    }
+    account.responses["sqs list-queues"] = {
+        "QueueUrls": [f"https://sqs.us-east-2.amazonaws.com/{ACCT}/sqs-useast2-oecalc-eks-argocd-events-dlq-dev"]
+    }
+    account.responses["cloudwatch describe-alarms"] = {
+        "MetricAlarms": [{"AlarmName": "alrm-useast2-oecalc-eks-argocd-dlq-dev"}, {"AlarmName": "alm-other"}]
+    }
+    account.responses["sso-admin list-instances"] = {"Instances": [{"InstanceArn": "arn:aws:sso:::instance/ssoins-x"}]}
+    account.responses["sso-admin list-applications"] = {
+        "Applications": [{"Name": "ekscp-useast2-oecalc-argocd-dev"}, {"Name": "other-application"}]
+    }
+    assert run_main() == 1
+    out = capsys.readouterr().out
+    for expected in (
+        "argo cd capability: ekscp-useast2-oecalc-argocd-dev",
+        f"capability role: {CAPABILITY_ROLE}",
+        "eventbridge rule: evr-useast2-oecalc-eks-argocd-sync-dev",
+        "dead-letter queue: sqs-useast2-oecalc-eks-argocd-events-dlq-dev",
+        "alarm: alrm-useast2-oecalc-eks-argocd-dlq-dev",
+        f"access entry: role/{CAPABILITY_ROLE} (cluster eksc-useast2-oecalc-dev)",
+        "identity center application: ekscp-useast2-oecalc-argocd-dev",
+    ):
+        assert expected in out, expected
+    assert "another-role" not in out and "alm-other" not in out
+    assert "other-application" not in out and "evr-useast2-oecalc-eks-other-dev" not in out
+    assert "eksc-useast2-other-dev" not in out
+    assert ACCT not in out
+
+
+def test_a_clean_environment_reports_no_capability_leftover(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_main() == 0
+    out = capsys.readouterr().out
+    assert "LEFT OVER: 0" in out and "capability" not in out
+
+
+def test_the_baseline_connection_is_expected_and_never_deleted(
+    account: Account, cli: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_main() == 0
+    out = capsys.readouterr().out
+    assert "Expected residues (not an error): 1" in out
+    assert "baseline connection: present, kept on purpose and never deleted" in out
+    assert CONNECTION_ARN not in out and "00000000-0000" not in out
+    writes = [c for c in cli.calls if re.search(r"\b(delete|remove|update|put|create)-", " ".join(c))]
+    assert writes == []
+
+
+def test_a_missing_connection_parameter_or_connection_is_not_an_error(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account.responses["ssm get-parameter"] = Reply(returncode=254, stderr="ParameterNotFound")
+    assert run_main() == 0
+    assert "baseline connection" not in capsys.readouterr().out
+
+
+def test_the_identity_center_region_is_used_for_its_calls(account: Account, cli: FakeCli) -> None:
+    assert run_main("--idc-region", "us-east-1") == 0
+    sso = [c for c in cli.calls if "sso-admin" in c]
+    assert sso and all(c[c.index("--region") + 1] == "us-east-1" for c in sso)
+    others = [c for c in cli.calls if "sso-admin" not in c]
+    assert all(c[c.index("--region") + 1] == "us-east-2" for c in others)
+
+
+def test_a_missing_permission_for_the_new_checks_is_reported_as_skipped(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account.responses["sso-admin list-instances"] = Reply(returncode=254, stderr="AccessDeniedException")
+    account.responses["events list-rules"] = Reply(returncode=254, stderr="AccessDeniedException")
+    assert run_main() == 3
+    out = capsys.readouterr().out
+    assert "SKIPPED" in out and "identity center" in out and "eventbridge rules" in out and "INCOMPLETE" in out
+
+
+def test_empty_inputs_are_reported_instead_of_narrowing_the_check_silently(
+    account: Account, cli: FakeCli, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_main("--idc-region", "", "--connection-parameter", "", complete=False) == 3
+    out = capsys.readouterr().out
+    assert "identity center (no --idc-region" in out and "baseline connection (no --connection-parameter" in out
+    assert not [c for c in cli.calls if "sso-admin" in c]
+
+
+def test_a_clean_run_says_that_the_identity_center_match_is_provisional(
+    account: Account, capsys: pytest.CaptureFixture[str]
+) -> None:
+    account.responses["sso-admin list-instances"] = {"Instances": [{"InstanceArn": "arn:aws:sso:::instance/ssoins-x"}]}
+    account.responses["sso-admin list-applications"] = {"Applications": [{"Name": "a"}, {"Name": "b"}]}
+    assert run_main() == 0
+    out = capsys.readouterr().out
+    assert "identity center applications scanned: 2, matched by an unverified name pattern only" in out
+
+
+def test_the_capability_policy_is_not_listed_because_it_is_inline_in_the_role(account: Account, cli: FakeCli) -> None:
+    assert run_main() == 0
+    assert not [c for c in cli.calls if "list-policies" in c]
+
+
+def test_every_printed_line_passes_the_redaction_filter(account: Account, capsys: pytest.CaptureFixture[str]) -> None:
+    account.responses["events list-rules"] = {"Rules": [{"Name": "evr-oecalc-eks-argocd-123456789012-dev"}]}
+    assert run_main() == 1
+    out = capsys.readouterr().out
+    assert "123456789012" not in out and "<account>" in out

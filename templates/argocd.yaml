@@ -1,0 +1,305 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Argo CD stack (spec 002): the EKS capability for Argo CD (managed, outside the VPC) with its role, the rule
+  that sends failed-sync and degraded-health notices to the alerts topic, its encrypted dead-letter queue and
+  the alarm on that queue. The cluster, security and storage stacks are deployed before this one.
+
+# Design notes (security design review section 8):
+# - The CodeConnections connection and IAM Identity Center belong to the accounts baseline; the connection is a
+#   parameter here, never a resource. Identity Center values and the connection ARN arrive only as NoEcho
+#   parameters through CFN_PARAM_<Name> (GitHub environment values). They have no default, no output and no
+#   description that repeats them. CloudFormation and DescribeCapability still show them to a caller with the
+#   right to read them (accepted, design 8.2).
+# - The role has no permissions boundary: team decision 2026-10-05, gap IAM-11 as for every other role of this
+#   project.
+# - ClusterName, CapabilityName, Type, Namespace and AwsIdc are create-only. A change of one of them replaces the
+#   capability: the unit has no allowReplacement in templates/stacks.json, so the change set guard stops the
+#   deployment (design 8.7).
+# - The access entry of the capability role is created by the capability itself (policies AmazonEKSArgoCDClusterPolicy
+#   and AmazonEKSArgoCDPolicy); it is not a resource of this template.
+# - The notifications ConfigMap (gitops/notifications) publishes to the default bus with source oecalc.eks.argocd and
+#   detail-type "Argo CD Application Notification", and puts the fields application and state in the event detail.
+#   The rule below matches exactly that contract.
+
+Parameters:
+  EnvType:
+    Type: String
+    AllowedValues: [dev, prod]
+  Context:
+    Type: String
+    Default: oecalc
+    AllowedPattern: "^[a-z0-9]+$"
+  RegionCode:
+    Type: String
+    AllowedPattern: "^[a-z0-9]+$"
+  TagTeamOwner:
+    Type: String
+    Description: Value of the team-owner tag
+  TagProjectName:
+    Type: String
+    Description: Value of the project-name tag
+  TagAppName:
+    Type: String
+    Description: Value of the app-name tag
+  TagRepoName:
+    Type: String
+    Description: Value of the repo-name tag; also the repository of this project that Argo CD reads
+  GitHubOrganization:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
+    Description: GitHub organization that owns this repository and the configuration repository
+  ConfigRepositoryName:
+    Type: String
+    AllowedPattern: "^[A-Za-z0-9._-]{1,100}$"
+    Description: Configuration repository that records the image digest, the chart commit and the controller version
+  IdcInstanceArn:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^arn:aws[a-z-]*:sso:::instance/(sso)?ins-[a-zA-Z0-9-.]{16}$"
+    Description: IAM Identity Center instance (GitHub environment value)
+  IdcRegion:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^[a-z]{2}(-[a-z]+)+-[0-9]$"
+    Description: Region of the IAM Identity Center instance (GitHub environment value)
+  ArgoCdAdminIdentityId:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^[0-9a-fA-F-]{36,47}$"
+    Description: Identity Center user mapped to the ADMIN role of Argo CD (GitHub environment value)
+  CodeConnectionArn:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^arn:aws[a-z-]*:(codeconnections|codestar-connections):[a-z0-9-]+:[0-9]{12}:connection/[0-9a-f-]{36}$"
+    Description: Connection of the accounts baseline to GitHub (GitHub environment value)
+
+Resources:
+  # ---------------------------------------------------------
+  # Role of the capability: reads the two repositories through the connection (read only) and publishes
+  # notifications to the default bus under one event source. Nothing else.
+  # ---------------------------------------------------------
+  CapabilityRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "iamr-${RegionCode}-${Context}-eks-argocd-${EnvType}"
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: capabilities.eks.amazonaws.com
+            Action:
+              - sts:AssumeRole
+              - sts:TagSession
+      Policies:
+        - PolicyName: !Sub "iamp-${RegionCode}-${Context}-eks-argocd-${EnvType}"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadBothRepositoriesThroughTheConnection
+                Effect: Allow
+                Action: codeconnections:UseConnection
+                Resource: !Ref CodeConnectionArn
+                Condition:
+                  StringEquals:
+                    codeconnections:FullRepositoryId:
+                      - !Sub "${GitHubOrganization}/${TagRepoName}"
+                      - !Sub "${GitHubOrganization}/${ConfigRepositoryName}"
+                    codeconnections:ProviderPermissionsRequired: read_only
+              - Sid: PublishNotificationsToTheDefaultBus
+                Effect: Allow
+                Action: events:PutEvents
+                Resource: !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:event-bus/default"
+                Condition:
+                  StringEquals:
+                    events:source: oecalc.eks.argocd
+      Tags:
+        - Key: Name
+          Value: !Sub "iamr-${RegionCode}-${Context}-eks-argocd-${EnvType}"
+        - Key: team-owner
+          Value: !Ref TagTeamOwner
+        - Key: project-name
+          Value: !Ref TagProjectName
+        - Key: app-name
+          Value: !Ref TagAppName
+        - Key: repo-name
+          Value: !Ref TagRepoName
+        - Key: env-type
+          Value: !Ref EnvType
+
+  # ---------------------------------------------------------
+  # The capability: managed Argo CD, public endpoint behind the Identity Center sign-in (owner decision, IB-05 later).
+  # Only the owner is mapped, to ADMIN. RETAIN is the only propagation policy the service accepts.
+  # ---------------------------------------------------------
+  ArgoCdCapability:
+    Type: AWS::EKS::Capability
+    Properties:
+      CapabilityName: !Sub "ekscp-${RegionCode}-${Context}-argocd-${EnvType}"
+      ClusterName:
+        Fn::ImportValue: !Sub "stk-${RegionCode}-${Context}-eks-cluster-${EnvType}:ClusterName"
+      Type: ARGOCD
+      RoleArn: !GetAtt CapabilityRole.Arn
+      DeletePropagationPolicy: RETAIN
+      Configuration:
+        ArgoCd:
+          Namespace: argocd
+          AwsIdc:
+            IdcInstanceArn: !Ref IdcInstanceArn
+            IdcRegion: !Ref IdcRegion
+          RbacRoleMappings:
+            - Role: ADMIN
+              Identities:
+                - Id: !Ref ArgoCdAdminIdentityId
+                  Type: SSO_USER
+      Tags:
+        - Key: Name
+          Value: !Sub "ekscp-${RegionCode}-${Context}-argocd-${EnvType}"
+        - Key: team-owner
+          Value: !Ref TagTeamOwner
+        - Key: project-name
+          Value: !Ref TagProjectName
+        - Key: app-name
+          Value: !Ref TagAppName
+        - Key: repo-name
+          Value: !Ref TagRepoName
+        - Key: env-type
+          Value: !Ref EnvType
+
+  # ---------------------------------------------------------
+  # Failed sync or degraded health: notification events on the default bus go to the alerts topic. The queue
+  # keeps what the rule could not deliver; the alarm below tells the owner.
+  # ---------------------------------------------------------
+  SyncEventsDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "sqs-${RegionCode}-${Context}-eks-argocd-events-dlq-${EnvType}"
+      KmsMasterKeyId:
+        Fn::ImportValue: !Sub "stk-${RegionCode}-${Context}-eks-security-${EnvType}:DataKeyAlias"
+      MessageRetentionPeriod: 1209600 # 14 days, the maximum
+      ReceiveMessageWaitTimeSeconds: 20 # SQS-04
+      Tags:
+        - Key: Name
+          Value: !Sub "sqs-${RegionCode}-${Context}-eks-argocd-events-dlq-${EnvType}"
+        - Key: team-owner
+          Value: !Ref TagTeamOwner
+        - Key: project-name
+          Value: !Ref TagProjectName
+        - Key: app-name
+          Value: !Ref TagAppName
+        - Key: repo-name
+          Value: !Ref TagRepoName
+        - Key: env-type
+          Value: !Ref EnvType
+
+  SyncEventsDeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SyncEventsDeadLetterQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OnlyThisRuleSendsFailedEvents
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt SyncEventsDeadLetterQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt SyncRule.Arn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action:
+              - sqs:SendMessage
+              - sqs:ReceiveMessage
+              - sqs:DeleteMessage
+              - sqs:GetQueueAttributes
+            Resource: !GetAtt SyncEventsDeadLetterQueue.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  SyncRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "evr-${RegionCode}-${Context}-eks-argocd-sync-${EnvType}"
+      Description: Failed syncs and degraded health of the Argo CD applications to the alerts topic
+      State: ENABLED
+      EventPattern:
+        source: [oecalc.eks.argocd]
+        detail-type: [Argo CD Application Notification]
+        account: [!Ref "AWS::AccountId"]
+      Targets:
+        - Id: alerts-topic
+          Arn:
+            Fn::ImportValue: !Sub "stk-${RegionCode}-${Context}-eks-security-${EnvType}:AlertsTopicArn"
+          RetryPolicy: # EVB-02
+            MaximumRetryAttempts: 8
+            MaximumEventAgeInSeconds: 3600
+          DeadLetterConfig: # EVB-01
+            Arn: !GetAtt SyncEventsDeadLetterQueue.Arn
+          InputTransformer:
+            InputPathsMap:
+              application: $.detail.application
+              state: $.detail.state
+            InputTemplate: '"Argo CD application <application>: <state>"'
+      Tags:
+        - Key: Name
+          Value: !Sub "evr-${RegionCode}-${Context}-eks-argocd-sync-${EnvType}"
+        - Key: team-owner
+          Value: !Ref TagTeamOwner
+        - Key: project-name
+          Value: !Ref TagProjectName
+        - Key: app-name
+          Value: !Ref TagAppName
+        - Key: repo-name
+          Value: !Ref TagRepoName
+        - Key: env-type
+          Value: !Ref EnvType
+
+  # D34: new alarms use alrm-; the deployed alarms keep alm-.
+  SyncEventsDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "alrm-${RegionCode}-${Context}-eks-argocd-dlq-${EnvType}"
+      AlarmDescription: "Failed-sync notices could not be delivered: look at the dead-letter queue of the Argo CD rule"
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt SyncEventsDeadLetterQueue.QueueName
+      AlarmActions:
+        - Fn::ImportValue: !Sub "stk-${RegionCode}-${Context}-eks-security-${EnvType}:AlertsTopicArn"
+      Tags:
+        - Key: Name
+          Value: !Sub "alrm-${RegionCode}-${Context}-eks-argocd-dlq-${EnvType}"
+        - Key: team-owner
+          Value: !Ref TagTeamOwner
+        - Key: project-name
+          Value: !Ref TagProjectName
+        - Key: app-name
+          Value: !Ref TagAppName
+        - Key: repo-name
+          Value: !Ref TagRepoName
+        - Key: env-type
+          Value: !Ref EnvType
+
+Outputs:
+  CapabilityName:
+    Description: Name of the Argo CD capability
+    Value: !Sub "ekscp-${RegionCode}-${Context}-argocd-${EnvType}"
+  RoleName:
+    Description: Role of the capability (the register step binds the deployment RBAC to its access entry)
+    Value: !Ref CapabilityRole
+  RoleArn:
+    Description: ARN of the role of the capability; read only by the register step, never written to Git or to a log
+    Value: !GetAtt CapabilityRole.Arn

@@ -1,0 +1,45 @@
+# Write access (and Secret read) in the namespace "calculator": exactly the kinds that the calculator chart renders
+# (the namespaced whitelist of AppProject calculator). No Secret write, no Role or RoleBinding, no bind or escalate:
+# the chart renders none of them. The namespace is the only place of this role.
+# Placeholder: ${CAPABILITY_ROLE_ARN}.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oecalc-argocd-calculator
+  namespace: calculator
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [""]
+    resources: [limitranges, resourcequotas, serviceaccounts, services]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [get, list, watch]
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [create, delete, get, list, patch, update, watch]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses, networkpolicies]
+    verbs: [create, delete, get, list, patch, update, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oecalc-argocd-calculator
+  namespace: calculator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oecalc-argocd-calculator
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: eks-access-entry:${CAPABILITY_ROLE_ARN}

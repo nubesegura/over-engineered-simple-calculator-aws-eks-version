@@ -1,6 +1,7 @@
 # Read-only access to nodes and node metrics for the bastion (requirement 10.2). AmazonEKSViewPolicy does not
 # cover cluster-scoped nodes. The group is attached to the bastion access entry (templates/bastion.yaml).
-# Applied by scripts/helm_addons.sh with kubectl apply.
+# Applied by the platform Application of Argo CD. The bastion group can read nodes only after that Application has synced.
+# Read access to the Argo CD Applications is separate: gitops/rbac/operator.yaml (applied by register).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

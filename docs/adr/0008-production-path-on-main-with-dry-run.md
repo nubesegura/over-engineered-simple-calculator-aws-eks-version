@@ -13,6 +13,8 @@ Status: Accepted (2026-10-13)
 - The `prod` environment needs the variables `AWS_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID`, `WAF_ACL_ARN` and the secrets `ROLE_ARN`, `AWS_ACCOUNT_ID`, `SUPPORT_EMAIL`.
 - There is no workflow that destroys `prod`: that is a manual action with a typed confirmation.
 
+> Note 2026-12-01: the variable `WAF_ACL_ARN` no longer exists. The `prod` WAF ACL ARN is read from the SSM parameter named by `WafAclParameterName` in `parameters/prod.json`; the decision of this ADR is unchanged.
+
 ## Consequences
 
 - The dry run is the entry gate of production: it finds parameter and template defects in the production account without creating anything. The alarms stack is not part of it, because its dimensions exist only after the release.

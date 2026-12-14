@@ -35,6 +35,8 @@ WORKER = "ingest"
 ROUTES = {name: [f"/api/v1/{name}", f"/api/eks/v1/{name}"] for name in HTTP}
 ANN = "alb.ingress.kubernetes.io/"
 TAG_KEYS = ["team-owner", "project-name", "app-name", "repo-name", "env-type"]
+HOOK = "argocd.argoproj.io/hook"
+HOOK_KEYS = (HOOK, "argocd.argoproj.io/hook-delete-policy", "argocd.argoproj.io/sync-wave")
 POLICIES = {"default-deny-all", *(f"{name}-network" for name in [*HTTP, WORKER, "migrate"])}
 
 
@@ -84,16 +86,15 @@ def test_resource_quota_and_limit_range(docs: list[Doc]) -> None:
     assert {"default", "defaultRequest", "min", "max"} <= set(container)
 
 
-def test_service_accounts_carry_only_the_helm_ownership_annotations(docs: list[Doc]) -> None:
+def test_service_accounts_have_no_annotations_except_the_migrate_hook(docs: list[Doc]) -> None:
     accounts = of_kind(docs, "ServiceAccount")
     assert sorted(a["metadata"]["name"] for a in accounts) == ["calc", "history", "ingest", "migrate"]
     for account in accounts:
-        # Pod Identity needs no annotation (never a role ARN here); the Helm ownership metadata lets the release
-        # adopt accounts that were applied before it
-        assert set(account["metadata"]["annotations"]) == {
-            "meta.helm.sh/release-name",
-            "meta.helm.sh/release-namespace",
-        }
+        # Pod Identity needs no annotation (never a role ARN here); only the migrate account is a hook
+        if account["metadata"]["name"] == "migrate":
+            assert set(account["metadata"]["annotations"]) == set(HOOK_KEYS)
+        else:
+            assert "annotations" not in account["metadata"]
         assert account["automountServiceAccountToken"] is False
 
 
@@ -228,7 +229,8 @@ def test_migrate_job_exists_once_and_is_one_shot(docs: list[Doc]) -> None:
     job = jobs[0]
     assert job["metadata"]["name"] == "migrate-1"  # the release revision of `helm template`
     spec = job["spec"]
-    assert spec["backoffLimit"] == 0 and spec["ttlSecondsAfterFinished"] > 0
+    assert spec["backoffLimit"] == 0
+    assert "ttlSecondsAfterFinished" not in spec and spec["activeDeadlineSeconds"] == 100
     pod = spec["template"]["spec"]
     assert pod["restartPolicy"] == "Never" and pod["serviceAccountName"] == "migrate"
     container = pod["containers"][0]
@@ -236,6 +238,14 @@ def test_migrate_job_exists_once_and_is_one_shot(docs: list[Doc]) -> None:
     env = {e["name"] for e in container["env"]}
     assert {"MASTER_SECRET_ARN", "DB_INSTANCE_HOST", "DB_HOST", "APP_SECRET_ARN"} <= env
     assert "probes" not in pod and "readinessProbe" not in container
+
+
+@pytest.mark.parametrize("deadline", [100, 75])
+def test_migrate_job_receives_its_own_deadline_as_the_settings_reference(env: str, deadline: int) -> None:
+    job = of_kind(render(env, {"migrate.activeDeadlineSeconds": str(deadline)}), "Job")[0]
+    values = {e["name"]: e.get("value") for e in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+    assert values["MIGRATE_DEADLINE_SECONDS"] == str(deadline)
+    assert job["spec"]["activeDeadlineSeconds"] == deadline
 
 
 def test_migrate_job_name_follows_the_run_id(env: str) -> None:
@@ -292,13 +302,46 @@ def test_release_without_the_job_still_carries_the_migrate_policy(env: str, docs
     assert policy_map(release_docs)["migrate-network"] == policy_map(docs)["migrate-network"]
 
 
-def test_migrate_policy_carries_the_helm_ownership_annotations(env: str) -> None:
-    for overrides in ({}, {"migrate.enabled": False}):
-        policy = named(render(env, overrides), "NetworkPolicy", "migrate-network")
-        assert policy["metadata"]["annotations"] == {
-            "meta.helm.sh/release-name": "calculator",
-            "meta.helm.sh/release-namespace": "calculator",
-        }
+def hook(doc: Doc) -> tuple[str, str, int]:
+    """(hook phase, delete policy, sync wave) of an Argo CD hook object."""
+    annotations = doc["metadata"]["annotations"]
+    assert not [key for key in annotations if key.startswith("meta.helm.sh/")]
+    return (
+        annotations[HOOK],
+        annotations["argocd.argoproj.io/hook-delete-policy"],
+        int(annotations["argocd.argoproj.io/sync-wave"]),
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_migration_objects_are_presync_hooks_ordered_account_policy_job(env: str, enabled: bool) -> None:
+    docs = render(env, {"migrate.enabled": enabled})
+    account = named(docs, "ServiceAccount", "migrate")
+    policy = named(docs, "NetworkPolicy", "migrate-network")
+    assert hook(account) == ("PreSync", "BeforeHookCreation", -2)
+    assert hook(policy) == ("PreSync", "BeforeHookCreation", -1)
+    if enabled:
+        job = of_kind(docs, "Job")[0]
+        assert hook(job) == ("PreSync", "BeforeHookCreation", 0)
+        assert hook(account)[2] < hook(policy)[2] < hook(job)[2]
+        job_labels = job["spec"]["template"]["metadata"]["labels"]
+        assert policy["spec"]["podSelector"]["matchLabels"].items() <= job_labels.items()
+        selector = policy["spec"]["podSelector"]["matchLabels"].items()
+        for deployment in of_kind(docs, "Deployment"):
+            assert not selector <= deployment["spec"]["template"]["metadata"]["labels"].items()
+    else:
+        assert not of_kind(docs, "Job")
+
+
+def test_job_has_explicit_requests_and_limits_before_the_quota_exists(docs: list[Doc]) -> None:
+    resources = of_kind(docs, "Job")[0]["spec"]["template"]["spec"]["containers"][0]["resources"]
+    assert resources["requests"] and resources["limits"]
+
+
+def test_namespace_is_not_rendered_when_the_application_does_not_create_it(env: str) -> None:
+    docs = render(env, {"namespace.create": False})
+    assert of_kind(docs, "Namespace") == []
+    assert named(docs, "ServiceAccount", "migrate")
 
 
 @pytest.mark.parametrize("name", HTTP)

@@ -1,0 +1,111 @@
+{{- include "root.checks" . -}}
+{{- $stack := include "root.stack" . | fromJson -}}
+{{- $release := .Values.release -}}
+{{- $controller := "aws-load-balancer-controller" -}}
+# The calculator: the chart of this repository at the recorded commit, the image by digest, the stack values as
+# parameters of the root application (never from Git). The namespace is created by the register step, not by the chart or the application.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: calculator
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: calculator
+  destination:
+    name: {{ .Values.clusterName | quote }}
+    namespace: calculator
+  sources:
+    - repoURL: {{ .Values.repoUrl | quote }}
+      path: chart
+      targetRevision: {{ $release.chartRevision | quote }}
+      helm:
+        releaseName: calculator
+        valueFiles:
+          - values-{{ .Values.envType }}.yaml
+        parameters:
+          - name: envType
+            value: {{ .Values.envType | quote }}
+            forceString: true
+          - name: region
+            value: {{ .Values.region | quote }}
+            forceString: true
+          - name: image.digest
+            value: {{ $release.imageDigest | quote }}
+            forceString: true
+          - name: namespace.create
+            value: "false"
+          {{- range $name, $value := $stack }}
+          {{- if $value }}
+          - name: {{ $name | quote }}
+            value: {{ $value | quote }}
+            forceString: true
+          {{- end }}
+          {{- end }}
+  syncPolicy:
+    {{- include "root.syncPolicy" . | nindent 4 }}
+    syncOptions:
+      - RespectIgnoreDifferences=true
+  ignoreDifferences:
+    {{- include "root.ignoreDifferences" . | nindent 4 }}
+---
+# The AWS Load Balancer Controller: the public eks-charts chart at the exact recorded version, the values file and the
+# operator RBAC of this repository at the recorded commit. The pipeline makes this application Healthy before it
+# records the release (no sync wave).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: platform
+  destination:
+    name: {{ .Values.clusterName | quote }}
+    namespace: {{ $controller }}
+  sources:
+    - repoURL: {{ .Values.controller.chartRepository | quote }}
+      chart: {{ $controller }}
+      targetRevision: {{ $release.controllerVersion | quote }}
+      helm:
+        releaseName: {{ $controller }}
+        valueFiles:
+          - $values/chart-addons/aws-load-balancer-controller.values.yaml
+        parameters:
+          - name: replicaCount
+            value: {{ .Values.controller.replicaCount | quote }}
+          - name: clusterName
+            value: {{ .Values.clusterName | quote }}
+            forceString: true
+          - name: region
+            value: {{ .Values.region | quote }}
+            forceString: true
+          - name: vpcId
+            value: {{ .Values.vpcId | quote }}
+            forceString: true
+          {{- range $tag, $value := .Values.tags }}
+          - name: {{ printf "defaultTags.%s" $tag | quote }}
+            value: {{ $value | quote }}
+            forceString: true
+          {{- end }}
+          - name: defaultTags.env-type
+            value: {{ .Values.envType | quote }}
+            forceString: true
+    - repoURL: {{ .Values.repoUrl | quote }}
+      targetRevision: {{ $release.chartRevision | quote }}
+      ref: values
+    - repoURL: {{ .Values.repoUrl | quote }}
+      targetRevision: {{ $release.chartRevision | quote }}
+      path: chart-addons
+      directory:
+        include: operator-rbac.yaml
+  syncPolicy:
+    {{- include "root.syncPolicy" . | nindent 4 }}
+    syncOptions:
+      - RespectIgnoreDifferences=true
+      # The controller CRDs are too large for the annotation of client-side apply
+      - ServerSideApply=true
+  ignoreDifferences:
+    {{- include "root.ignoreDifferences" . | nindent 4 }}
